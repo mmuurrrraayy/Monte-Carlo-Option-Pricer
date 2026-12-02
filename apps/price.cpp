@@ -1,16 +1,6 @@
-#include "cpuid_guard.hpp"
+#include "pricer/pricer.hpp"
 
-#include "pricer/core/types.hpp"
-#include "pricer/engines/black_scholes.hpp"
-#include "pricer/engines/monte_carlo.hpp"
-#include "pricer/engines/thread_pool.hpp"
-#include "pricer/models/gbm.hpp"
-#include "pricer/models/heston.hpp"
-#include "pricer/payoffs/asian.hpp"
-#include "pricer/payoffs/barrier.hpp"
-#include "pricer/payoffs/european.hpp"
-#include "pricer/payoffs/lookback.hpp"
-
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -18,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <expected>
 #include <string>
 #include <string_view>
 
@@ -65,8 +56,8 @@ void usage() {
         "  --theta-h <f>         bump for CRN theta estimate             (default 0.005)\n"
         "  --no-reference        suppress closed-form Black-Scholes comparison\n"
         "\n"
-        "Black-Scholes AVX2 chain & Implied Volatility modes:\n"
-        "  --chain <n>           price an N-strike AVX2 SoA Black-Scholes chain\n"
+        "Black-Scholes SoA chain & Implied Volatility modes:\n"
+        "  --chain <n>           price an N-strike SoA Black-Scholes chain\n"
         "  --iv [price]          solve Black-Scholes IV for market price (or chain round-trip)\n"
         "  -h, --help            this message\n");
 }
@@ -107,6 +98,12 @@ bool arg_u64(int argc, char** argv, int& i, std::uint64_t& out) {
     return true;
 }
 
+int print_validation_error(ValidationError err) {
+    const std::string_view msg = to_string(err);
+    std::fprintf(stderr, "error: %.*s\n", static_cast<int>(msg.size()), msg.data());
+    return 2;
+}
+
 const char* payoff_name(PayoffKind k, BarrierType bt, LookbackStyle ls) {
     switch (k) {
         case PayoffKind::European:   return "european";
@@ -130,6 +127,19 @@ void print_pricing_result(const PricingResult& res) {
     std::printf("\nprice      %.8f\n", res.price);
     std::printf("std_error  %.8f\n", res.std_error);
     std::printf("95%% CI     [%.8f, %.8f]\n", res.ci_low, res.ci_high);
+}
+
+void print_price_summary(double price, double std_error) {
+    constexpr double kZ95 = 1.959963984540054;
+    std::printf("\nprice      %.8f\n", price);
+    std::printf("std_error  %.8f\n", std_error);
+    std::printf("95%% CI     [%.8f, %.8f]\n", price - kZ95 * std_error, price + kZ95 * std_error);
+}
+
+void print_bs_reference(double mc_price, double mc_se, const GreeksResult& bs_ref) {
+    std::printf("\nblack_scholes %.8f   diff %+.8f   (%+.2f se)\n",
+                bs_ref.price, mc_price - bs_ref.price,
+                mc_se > 0.0 ? (mc_price - bs_ref.price) / mc_se : 0.0);
 }
 
 void print_gbm_greeks(const MCGreeksResult& g, bool want_ref, const GreeksResult* ref) {
@@ -187,18 +197,14 @@ void print_heston_greeks(const HestonGreeksResult& g) {
     }
 }
 
-template <OptionType Type>
-int run_chain_mode(double s0, double r, double q, double sigma, double T,
+int run_chain_mode(OptionType type, double s0, double r, double q, double sigma, double T,
                    std::size_t n, bool want_greeks, bool want_iv) {
     if (n == 0) {
         std::fprintf(stderr, "error: --chain count must be >= 1\n");
         return 2;
     }
     if (auto mp = MarketParams::create(s0, r, sigma, T, q); !mp.has_value()) {
-        std::fprintf(stderr, "error: %.*s\n",
-                     static_cast<int>(to_string(mp.error()).size()),
-                     to_string(mp.error()).data());
-        return 2;
+        return print_validation_error(mp.error());
     }
 
     OptionChainSoA chain(n);
@@ -214,9 +220,9 @@ int run_chain_mode(double s0, double r, double q, double sigma, double T,
 
     const auto t0 = std::chrono::steady_clock::now();
     if (want_greeks) {
-        price_and_greeks_chain_avx2<Type>(chain, greeks);
+        price_and_greeks_chain(type, chain, greeks);
     } else {
-        price_chain_avx2<Type>(chain, prices.data());
+        price_chain(type, chain, prices);
     }
     const auto t1 = std::chrono::steady_clock::now();
     const double price_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
@@ -227,7 +233,7 @@ int run_chain_mode(double s0, double r, double q, double sigma, double T,
     if (want_iv) {
         const double* mkt = want_greeks ? greeks.price.data() : prices.data();
         const auto ti0 = std::chrono::steady_clock::now();
-        implied_vol_chain_avx2<Type>(chain, mkt, ivs.data());
+        implied_vol_chain(type, chain, mkt, ivs.data());
         const auto ti1 = std::chrono::steady_clock::now();
         iv_us = std::chrono::duration<double, std::micro>(ti1 - ti0).count();
         for (std::size_t i = 0; i < n; ++i) {
@@ -239,8 +245,8 @@ int run_chain_mode(double s0, double r, double q, double sigma, double T,
         }
     }
 
-    std::printf("black-scholes AVX2 chain  %s  N=%zu  S0=%.6g  r=%.6g  q=%.6g  sigma=%.6g  T=%.6g\n",
-                Type == OptionType::Call ? "call" : "put", n, s0, r, q, sigma, T);
+    std::printf("black-scholes SoA chain  %s  N=%zu  S0=%.6g  r=%.6g  q=%.6g  sigma=%.6g  T=%.6g\n",
+                type == OptionType::Call ? "call" : "put", n, s0, r, q, sigma, T);
     std::printf("price%s: %.2f us (%.2f ns/option)\n",
                 want_greeks ? "+5greeks" : "",
                 price_us, (price_us * 1e3) / static_cast<double>(n));
@@ -286,8 +292,8 @@ int run_chain_mode(double s0, double r, double q, double sigma, double T,
     return 0;
 }
 
-template <OptionType Type>
-int run_single_iv_mode(double s0, double K, double r, double q, double T, double mkt_price) {
+int run_single_iv_mode(OptionType type, double s0, double K, double r, double q,
+                       double T, double mkt_price) {
     if (!std::isfinite(s0) || s0 <= 0.0 || !std::isfinite(K) || K <= 0.0 ||
         !std::isfinite(r) || !std::isfinite(q) || !std::isfinite(T) || T <= 0.0 ||
         !std::isfinite(mkt_price)) {
@@ -295,214 +301,87 @@ int run_single_iv_mode(double s0, double K, double r, double q, double T, double
         return 2;
     }
 
-    OptionChainSoA chain(1);
-    chain.set(0, s0, K, r, q, 0.20, T);
-    AlignedBuffer mkt(chain.padded_n);
-    AlignedBuffer out_iv(chain.padded_n);
-    mkt[0] = mkt_price;
-
-    implied_vol_chain_avx2<Type>(chain, mkt.data(), out_iv.data());
-    const double iv = out_iv[0];
+    const double iv = black_scholes_implied_vol(type, s0, K, r, q, T, mkt_price);
 
     std::printf("black-scholes IV  %s  S0=%.6g  K=%.6g  r=%.6g  q=%.6g  T=%.6g  market_price=%.8f\n",
-                Type == OptionType::Call ? "call" : "put", s0, K, r, q, T, mkt_price);
+                type == OptionType::Call ? "call" : "put", s0, K, r, q, T, mkt_price);
     if (!std::isfinite(iv)) {
         std::fprintf(stderr, "error: market price %.8f lies outside Black-Scholes no-arbitrage bounds\n",
                      mkt_price);
         return 2;
     }
-    const double check_p = black_scholes_price<Type>(s0, K, r, q, iv, T);
+    const double check_p = black_scholes_price(type, s0, K, r, q, iv, T);
     std::printf("\nimplied_vol  %.12f\n", iv);
     std::printf("bs_price(iv) %.12f  (residual %+.3e)\n", check_p, check_p - mkt_price);
     return 0;
 }
 
-void print_price_summary(double price, double std_error) {
-    constexpr double kZ95 = 1.959963984540054;
-    std::printf("\nprice      %.8f\n", price);
-    std::printf("std_error  %.8f\n", std_error);
-    std::printf("95%% CI     [%.8f, %.8f]\n", price - kZ95 * std_error, price + kZ95 * std_error);
-}
-
-void print_bs_reference(double mc_price, double mc_se, const GreeksResult& bs_ref) {
-    std::printf("\nblack_scholes %.8f   diff %+.8f   (%+.2f se)\n",
-                bs_ref.price, mc_price - bs_ref.price,
-                mc_se > 0.0 ? (mc_price - bs_ref.price) / mc_se : 0.0);
-}
-
-template <typename Engine>
-int run_mc_engine(Engine& eng, const SimConfig& cfg, const GreeksConfig& gcfg,
-                  const HestonGreeksConfig& hcfg, bool want_greeks, bool want_ref,
-                  const MarketParams* gbm_mp, double strike, OptionType opt_type) {
-    const bool has_bs_ref = (gbm_mp != nullptr && want_ref);
-    GreeksResult bs_ref{};
-    if (has_bs_ref) {
-        bs_ref = (opt_type == OptionType::Call)
-            ? black_scholes_greeks<OptionType::Call>(gbm_mp->s0, strike, gbm_mp->r, gbm_mp->q, gbm_mp->sigma, gbm_mp->T)
-            : black_scholes_greeks<OptionType::Put>(gbm_mp->s0, strike, gbm_mp->r, gbm_mp->q, gbm_mp->sigma, gbm_mp->T);
-    }
-
-    if (!want_greeks) {
-        const auto res = eng.price(cfg);
-        if (!res.has_value()) {
-            const auto msg = to_string(res.error());
-            std::fprintf(stderr, "error: %.*s\n", static_cast<int>(msg.size()), msg.data());
-            return 2;
-        }
-        print_pricing_result(*res);
-        if (has_bs_ref) {
-            print_bs_reference(res->price, res->std_error, bs_ref);
-        }
-        return 0;
-    }
-
-    using Proc = typename Engine::process_type;
-    using Pay = typename Engine::payoff_type;
-    if constexpr (supports_gbm_5_greeks_v<Proc, Pay>) {
-        const auto g = eng.price_with_greeks(cfg, gcfg);
-        if (!g.has_value()) {
-            const auto msg = to_string(g.error());
-            std::fprintf(stderr, "error: %.*s\n", static_cast<int>(msg.size()), msg.data());
-            return 2;
-        }
-        print_price_summary(g->price.value, g->price.std_error);
-        if (has_bs_ref) {
-            print_bs_reference(g->price.value, g->price.std_error, bs_ref);
-        }
-        print_gbm_greeks(*g, has_bs_ref, has_bs_ref ? &bs_ref : nullptr);
-    } else if constexpr (supports_barrier_greeks_v<Proc, Pay>) {
-        const auto g = eng.price_with_barrier_greeks(cfg, gcfg);
-        if (!g.has_value()) {
-            const auto msg = to_string(g.error());
-            std::fprintf(stderr, "error: %.*s\n", static_cast<int>(msg.size()), msg.data());
-            return 2;
-        }
-        print_price_summary(g->price.value, g->price.std_error);
-        print_barrier_greeks(*g);
-    } else if constexpr (supports_heston_greeks_v<Proc, Pay>) {
-        const auto g = eng.price_with_heston_greeks(cfg, hcfg);
-        if (!g.has_value()) {
-            const auto msg = to_string(g.error());
-            std::fprintf(stderr, "error: %.*s\n", static_cast<int>(msg.size()), msg.data());
-            return 2;
-        }
-        print_price_summary(g->price.value, g->price.std_error);
-        print_heston_greeks(*g);
-    } else {
-        std::fprintf(stderr, "error: Greeks are not supported for Heston x Barrier (discontinuous payoff)\n");
-        return 2;
-    }
-    return 0;
-}
-
-template <ProcessPolicy Process, PayoffPolicy Payoff>
-int dispatch_sampling(const Process& proc, const Payoff& payoff, ThreadPool* pool,
-                      bool antithetic, const SimConfig& cfg, const GreeksConfig& gcfg,
-                      const HestonGreeksConfig& hcfg, bool want_greeks, bool want_ref,
-                      const MarketParams* gbm_mp, double strike, OptionType opt_type) {
-    if (antithetic) {
-        MonteCarloEngine<Process, Payoff, AntitheticSampling> eng(proc, payoff, pool);
-        return run_mc_engine(eng, cfg, gcfg, hcfg, want_greeks, want_ref, gbm_mp, strike, opt_type);
-    } else {
-        MonteCarloEngine<Process, Payoff, StandardSampling> eng(proc, payoff, pool);
-        return run_mc_engine(eng, cfg, gcfg, hcfg, want_greeks, want_ref, gbm_mp, strike, opt_type);
-    }
-}
-
-template <ProcessPolicy Process, OptionType Type>
-int dispatch_payoff(const Process& proc, PayoffKind pkind, double K,
-                    bool has_barrier, double barrier_val, BarrierType btype,
-                    LookbackStyle lb_style, ThreadPool* pool, bool antithetic,
-                    const SimConfig& cfg, const GreeksConfig& gcfg,
-                    const HestonGreeksConfig& hcfg, bool want_greeks, bool want_ref,
-                    const MarketParams* gbm_mp) {
+std::expected<PayoffSpec, ValidationError>
+build_payoff_spec(PayoffKind pkind, OptionType type, double K,
+                  double barrier, BarrierType btype, double s0,
+                  LookbackStyle lb_style) {
     switch (pkind) {
         case PayoffKind::European: {
-            const auto p = EuropeanPayoff<Type>::create(K);
-            if (!p.has_value()) {
-                const auto msg = to_string(p.error());
-                std::fprintf(stderr, "error: %.*s\n", static_cast<int>(msg.size()), msg.data());
-                return 2;
-            }
-            return dispatch_sampling(proc, *p, pool, antithetic, cfg, gcfg, hcfg,
-                                     want_greeks, want_ref, gbm_mp, K, Type);
+            auto s = EuropeanSpec::create(type, K);
+            if (!s.has_value()) return std::unexpected(s.error());
+            return PayoffSpec{*s};
         }
         case PayoffKind::AsianGeom: {
-            const auto p = GeometricAsianPayoff<Type>::create(K);
-            if (!p.has_value()) {
-                const auto msg = to_string(p.error());
-                std::fprintf(stderr, "error: %.*s\n", static_cast<int>(msg.size()), msg.data());
-                return 2;
-            }
-            return dispatch_sampling(proc, *p, pool, antithetic, cfg, gcfg, hcfg,
-                                     want_greeks, false, nullptr, K, Type);
+            auto s = GeometricAsianSpec::create(type, K);
+            if (!s.has_value()) return std::unexpected(s.error());
+            return PayoffSpec{*s};
         }
         case PayoffKind::AsianArith: {
-            const auto p = ArithmeticAsianPayoff<Type>::create(K);
-            if (!p.has_value()) {
-                const auto msg = to_string(p.error());
-                std::fprintf(stderr, "error: %.*s\n", static_cast<int>(msg.size()), msg.data());
-                return 2;
-            }
-            return dispatch_sampling(proc, *p, pool, antithetic, cfg, gcfg, hcfg,
-                                     want_greeks, false, nullptr, K, Type);
+            auto s = ArithmeticAsianSpec::create(type, K);
+            if (!s.has_value()) return std::unexpected(s.error());
+            return PayoffSpec{*s};
         }
         case PayoffKind::Barrier: {
-            if (!has_barrier) {
-                std::fprintf(stderr, "error: --payoff barrier requires --barrier <level>\n");
-                return 2;
-            }
-            auto run_b = [&]<BarrierType BT>() -> int {
-                const auto p = BarrierPayoff<Type, BT>::create(K, barrier_val, proc.initial_spot());
-                if (!p.has_value()) {
-                    const auto msg = to_string(p.error());
-                    std::fprintf(stderr, "error: %.*s\n", static_cast<int>(msg.size()), msg.data());
-                    return 2;
-                }
-                return dispatch_sampling(proc, *p, pool, antithetic, cfg, gcfg, hcfg,
-                                         want_greeks, false, nullptr, K, Type);
-            };
-            switch (btype) {
-                case BarrierType::UpOut:   return run_b.template operator()<BarrierType::UpOut>();
-                case BarrierType::DownOut: return run_b.template operator()<BarrierType::DownOut>();
-                case BarrierType::UpIn:    return run_b.template operator()<BarrierType::UpIn>();
-                case BarrierType::DownIn:  return run_b.template operator()<BarrierType::DownIn>();
-            }
-            return 2;
+            auto s = BarrierSpec::create(type, btype, K, barrier, s0);
+            if (!s.has_value()) return std::unexpected(s.error());
+            return PayoffSpec{*s};
         }
         case PayoffKind::Lookback: {
-            if (lb_style == LookbackStyle::FixedStrike) {
-                const auto p = LookbackPayoff<Type, LookbackStyle::FixedStrike>::create(K);
-                if (!p.has_value()) {
-                    const auto msg = to_string(p.error());
-                    std::fprintf(stderr, "error: %.*s\n", static_cast<int>(msg.size()), msg.data());
-                    return 2;
-                }
-                return dispatch_sampling(proc, *p, pool, antithetic, cfg, gcfg, hcfg,
-                                         want_greeks, false, nullptr, K, Type);
-            } else {
-                const auto p = LookbackPayoff<Type, LookbackStyle::FloatingStrike>::create();
-                if (!p.has_value()) {
-                    const auto msg = to_string(p.error());
-                    std::fprintf(stderr, "error: %.*s\n", static_cast<int>(msg.size()), msg.data());
-                    return 2;
-                }
-                return dispatch_sampling(proc, *p, pool, antithetic, cfg, gcfg, hcfg,
-                                         want_greeks, false, nullptr, K, Type);
-            }
+            auto s = LookbackSpec::create(type, lb_style, K);
+            if (!s.has_value()) return std::unexpected(s.error());
+            return PayoffSpec{*s};
         }
     }
-    return 2;
+    return std::unexpected(ValidationError::NonPositiveStrike);
+}
+
+std::expected<SmoothPayoffSpec, ValidationError>
+build_smooth_spec(PayoffKind pkind, OptionType type, double K, LookbackStyle lb_style) {
+    switch (pkind) {
+        case PayoffKind::European: {
+            auto s = EuropeanSpec::create(type, K);
+            if (!s.has_value()) return std::unexpected(s.error());
+            return SmoothPayoffSpec{*s};
+        }
+        case PayoffKind::AsianGeom: {
+            auto s = GeometricAsianSpec::create(type, K);
+            if (!s.has_value()) return std::unexpected(s.error());
+            return SmoothPayoffSpec{*s};
+        }
+        case PayoffKind::AsianArith: {
+            auto s = ArithmeticAsianSpec::create(type, K);
+            if (!s.has_value()) return std::unexpected(s.error());
+            return SmoothPayoffSpec{*s};
+        }
+        case PayoffKind::Lookback: {
+            auto s = LookbackSpec::create(type, lb_style, K);
+            if (!s.has_value()) return std::unexpected(s.error());
+            return SmoothPayoffSpec{*s};
+        }
+        case PayoffKind::Barrier:
+            break;
+    }
+    return std::unexpected(ValidationError::InvalidBarrier);
 }
 
 } // namespace
 
 int main(int argc, char** argv) {
-    if (!pricer_has_avx2_fma()) {
-        std::fprintf(stderr, "error: CPU does not support AVX2 + FMA (x86-64-v3 required)\n");
-        return 1;
-    }
-
     double s0 = 100.0;
     double K = 100.0;
     double r = 0.05;
@@ -625,8 +504,8 @@ int main(int argc, char** argv) {
         else if (a == "--lookback-style") {
             if (i + 1 >= argc) { std::fprintf(stderr, "error: --lookback-style needs a value\n"); return 2; }
             const std::string_view v(argv[++i]);
-            if (v == "fixed")         lookback_style = LookbackStyle::FixedStrike;
-            else if (v == "floating") lookback_style = LookbackStyle::FloatingStrike;
+            if (v == "fixed")          lookback_style = LookbackStyle::FixedStrike;
+            else if (v == "floating")  lookback_style = LookbackStyle::FloatingStrike;
             else {
                 std::fprintf(stderr, "error: --lookback-style must be 'fixed' or 'floating'\n");
                 return 2;
@@ -640,9 +519,8 @@ int main(int argc, char** argv) {
     }
 
     if (want_chain) {
-        return (type == OptionType::Call)
-            ? run_chain_mode<OptionType::Call>(s0, r, q, sigma, T, static_cast<std::size_t>(chain_n), want_greeks, want_iv)
-            : run_chain_mode<OptionType::Put>(s0, r, q, sigma, T, static_cast<std::size_t>(chain_n), want_greeks, want_iv);
+        return run_chain_mode(type, s0, r, q, sigma, T,
+                              static_cast<std::size_t>(chain_n), want_greeks, want_iv);
     }
 
     if (want_iv) {
@@ -650,16 +528,19 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "error: --iv requires a market price (or combine with --chain <n>)\n");
             return 2;
         }
-        return (type == OptionType::Call)
-            ? run_single_iv_mode<OptionType::Call>(s0, K, r, q, T, iv_market_price)
-            : run_single_iv_mode<OptionType::Put>(s0, K, r, q, T, iv_market_price);
+        return run_single_iv_mode(type, s0, K, r, q, T, iv_market_price);
     }
 
-    if (payoff == PayoffKind::Barrier && has_barrier && !has_barrier_type) {
-        barrier_type = (barrier > s0) ? BarrierType::UpOut : BarrierType::DownOut;
+    if (payoff == PayoffKind::Barrier) {
+        if (!has_barrier) {
+            std::fprintf(stderr, "error: --payoff barrier requires --barrier <level>\n");
+            return 2;
+        }
+        if (!has_barrier_type) {
+            barrier_type = (barrier > s0) ? BarrierType::UpOut : BarrierType::DownOut;
+        }
     }
 
-    // Validate before printing headers or spawning pool threads.
     if (want_greeks && model == ModelKind::Heston && payoff == PayoffKind::Barrier) {
         std::fprintf(stderr, "error: Greeks are not supported for Heston x Barrier (discontinuous payoff)\n");
         return 2;
@@ -674,6 +555,7 @@ int main(int argc, char** argv) {
     cfg.steps = static_cast<std::size_t>(steps);
     cfg.seed = seed;
     cfg.threads = active_threads;
+    cfg.sampling = want_anti ? SamplingMode::Antithetic : SamplingMode::Standard;
     cfg.force_multi_step = force_multi_step;
 
     GreeksConfig gcfg{};
@@ -689,46 +571,15 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (!exact_1step && cfg.steps < 1) {
-        const auto msg = to_string(ValidationError::InvalidSteps);
-        std::fprintf(stderr, "error: %.*s\n", static_cast<int>(msg.size()), msg.data());
-        return 2;
+        return print_validation_error(ValidationError::InvalidSteps);
     }
     if (want_greeks && (!std::isfinite(theta_h) || theta_h <= 0.0)) {
-        const auto msg = to_string(ValidationError::InvalidBump);
-        std::fprintf(stderr, "error: %.*s\n", static_cast<int>(msg.size()), msg.data());
-        return 2;
+        return print_validation_error(ValidationError::InvalidBump);
     }
 
-    if (payoff == PayoffKind::Barrier) {
-        if (!has_barrier) {
-            std::fprintf(stderr, "error: --payoff barrier requires --barrier <level>\n");
-            return 2;
-        }
-        auto check_barrier = [&]<BarrierType BT>() -> std::expected<void, ValidationError> {
-            const auto p = BarrierPayoff<OptionType::Call, BT>::create(K, barrier, s0);
-            if (!p.has_value()) {
-                return std::unexpected(p.error());
-            }
-            return {};
-        };
-        std::expected<void, ValidationError> b_ok{};
-        switch (barrier_type) {
-            case BarrierType::UpOut:   b_ok = check_barrier.template operator()<BarrierType::UpOut>(); break;
-            case BarrierType::DownOut: b_ok = check_barrier.template operator()<BarrierType::DownOut>(); break;
-            case BarrierType::UpIn:    b_ok = check_barrier.template operator()<BarrierType::UpIn>(); break;
-            case BarrierType::DownIn:  b_ok = check_barrier.template operator()<BarrierType::DownIn>(); break;
-        }
-        if (!b_ok.has_value()) {
-            const auto msg = to_string(b_ok.error());
-            std::fprintf(stderr, "error: %.*s\n", static_cast<int>(msg.size()), msg.data());
-            return 2;
-        }
-    } else if (!(payoff == PayoffKind::Lookback && lookback_style == LookbackStyle::FloatingStrike)) {
-        if (const auto p = EuropeanPayoff<OptionType::Call>::create(K); !p.has_value()) {
-            const auto msg = to_string(p.error());
-            std::fprintf(stderr, "error: %.*s\n", static_cast<int>(msg.size()), msg.data());
-            return 2;
-        }
+    const auto pspec = build_payoff_spec(payoff, type, K, barrier, barrier_type, s0, lookback_style);
+    if (!pspec.has_value()) {
+        return print_validation_error(pspec.error());
     }
 
     const std::size_t effective_paths = want_anti ? (cfg.paths / 2) * 2 : cfg.paths;
@@ -737,16 +588,13 @@ int main(int argc, char** argv) {
     if (model == ModelKind::GBM) {
         const auto mp = MarketParams::create(s0, r, sigma, T, q);
         if (!mp.has_value()) {
-            const auto msg = to_string(mp.error());
-            std::fprintf(stderr, "error: %.*s\n", static_cast<int>(msg.size()), msg.data());
-            return 2;
+            return print_validation_error(mp.error());
         }
-        ThreadPool pool(active_threads, true);
-        GBMProcess proc(*mp, cfg.steps > 0 ? cfg.steps : 1);
 
-        std::printf("%s  %s  %s  S0 %.6g  K %.6g  r %.6g  q %.6g  sigma %.6g  T %.6g",
+        ThreadPool pool(active_threads, true);
+
+        std::printf("%s  gbm  %s  S0 %.6g  K %.6g  r %.6g  q %.6g  sigma %.6g  T %.6g",
                     type == OptionType::Call ? "call" : "put",
-                    "gbm",
                     payoff_name(payoff, barrier_type, lookback_style),
                     s0, K, r, q, sigma, T);
         if (payoff == PayoffKind::Barrier && has_barrier) {
@@ -758,43 +606,78 @@ int main(int argc, char** argv) {
                     active_threads, static_cast<unsigned long long>(seed),
                     want_anti ? "  [antithetic]" : "");
 
-        return (type == OptionType::Call)
-            ? dispatch_payoff<GBMProcess, OptionType::Call>(
-                  proc, payoff, K, has_barrier, barrier, barrier_type, lookback_style,
-                  &pool, want_anti, cfg, gcfg, hcfg, want_greeks, want_ref, &(*mp))
-            : dispatch_payoff<GBMProcess, OptionType::Put>(
-                  proc, payoff, K, has_barrier, barrier, barrier_type, lookback_style,
-                  &pool, want_anti, cfg, gcfg, hcfg, want_greeks, want_ref, &(*mp));
-    } else {
-        if (!has_v0) v0 = sigma * sigma;
-        if (!has_htheta) htheta = sigma * sigma;
-        const auto hp = HestonParams::create(s0, r, v0, kappa, htheta, xi, rho, T, q);
-        if (!hp.has_value()) {
-            const auto msg = to_string(hp.error());
-            std::fprintf(stderr, "error: %.*s\n", static_cast<int>(msg.size()), msg.data());
-            return 2;
+        const bool has_bs_ref = (payoff == PayoffKind::European && want_ref);
+        GreeksResult bs_ref{};
+        if (has_bs_ref) {
+            bs_ref = black_scholes_greeks(type, mp->s0, K, mp->r, mp->q, mp->sigma, mp->T);
         }
-        ThreadPool pool(active_threads, true);
-        HestonProcess proc(*hp, cfg.steps > 0 ? cfg.steps : 1);
 
-        std::printf("%s  heston  %s  S0 %.6g  K %.6g  r %.6g  q %.6g  v0 %.6g  kappa %.6g  theta %.6g  xi %.6g  rho %.6g  T %.6g",
-                    type == OptionType::Call ? "call" : "put",
-                    payoff_name(payoff, barrier_type, lookback_style),
-                    s0, K, r, q, v0, kappa, htheta, xi, rho, T);
-        if (payoff == PayoffKind::Barrier && has_barrier) {
-            std::printf("  B %.6g", barrier);
+        if (!want_greeks) {
+            const auto res = price_gbm(*mp, *pspec, cfg, &pool);
+            if (!res.has_value()) return print_validation_error(res.error());
+            print_pricing_result(*res);
+            if (has_bs_ref) {
+                print_bs_reference(res->price, res->std_error, bs_ref);
+            }
+            return 0;
         }
-        std::printf("\npaths %zu  steps/path %zu  threads %zu  seed %llu%s\n",
-                    effective_paths, cfg.steps, active_threads,
-                    static_cast<unsigned long long>(seed),
-                    want_anti ? "  [antithetic]" : "");
 
-        return (type == OptionType::Call)
-            ? dispatch_payoff<HestonProcess, OptionType::Call>(
-                  proc, payoff, K, has_barrier, barrier, barrier_type, lookback_style,
-                  &pool, want_anti, cfg, gcfg, hcfg, want_greeks, false, nullptr)
-            : dispatch_payoff<HestonProcess, OptionType::Put>(
-                  proc, payoff, K, has_barrier, barrier, barrier_type, lookback_style,
-                  &pool, want_anti, cfg, gcfg, hcfg, want_greeks, false, nullptr);
+        if (payoff == PayoffKind::Barrier) {
+            const auto bspec = BarrierSpec::create(type, barrier_type, K, barrier, s0);
+            if (!bspec.has_value()) return print_validation_error(bspec.error());
+            const auto g = price_barrier_greeks(*mp, *bspec, cfg, gcfg, &pool);
+            if (!g.has_value()) return print_validation_error(g.error());
+            print_price_summary(g->price.value, g->price.std_error);
+            print_barrier_greeks(*g);
+            return 0;
+        }
+
+        const auto smooth = build_smooth_spec(payoff, type, K, lookback_style);
+        if (!smooth.has_value()) return print_validation_error(smooth.error());
+        const auto g = price_gbm_greeks(*mp, *smooth, cfg, gcfg, &pool);
+        if (!g.has_value()) return print_validation_error(g.error());
+        print_price_summary(g->price.value, g->price.std_error);
+        if (has_bs_ref) {
+            print_bs_reference(g->price.value, g->price.std_error, bs_ref);
+        }
+        print_gbm_greeks(*g, has_bs_ref, has_bs_ref ? &bs_ref : nullptr);
+        return 0;
     }
+
+    // Heston model
+    if (!has_v0) v0 = sigma * sigma;
+    if (!has_htheta) htheta = sigma * sigma;
+    const auto hp = HestonParams::create(s0, r, v0, kappa, htheta, xi, rho, T, q);
+    if (!hp.has_value()) {
+        return print_validation_error(hp.error());
+    }
+
+    ThreadPool pool(active_threads, true);
+
+    std::printf("%s  heston  %s  S0 %.6g  K %.6g  r %.6g  q %.6g  v0 %.6g  kappa %.6g  theta %.6g  xi %.6g  rho %.6g  T %.6g",
+                type == OptionType::Call ? "call" : "put",
+                payoff_name(payoff, barrier_type, lookback_style),
+                s0, K, r, q, v0, kappa, htheta, xi, rho, T);
+    if (payoff == PayoffKind::Barrier && has_barrier) {
+        std::printf("  B %.6g", barrier);
+    }
+    std::printf("\npaths %zu  steps/path %zu  threads %zu  seed %llu%s\n",
+                effective_paths, cfg.steps, active_threads,
+                static_cast<unsigned long long>(seed),
+                want_anti ? "  [antithetic]" : "");
+
+    if (!want_greeks) {
+        const auto res = price_heston(*hp, *pspec, cfg, &pool);
+        if (!res.has_value()) return print_validation_error(res.error());
+        print_pricing_result(*res);
+        return 0;
+    }
+
+    const auto smooth = build_smooth_spec(payoff, type, K, lookback_style);
+    if (!smooth.has_value()) return print_validation_error(smooth.error());
+    const auto g = price_heston_greeks(*hp, *smooth, cfg, hcfg, &pool);
+    if (!g.has_value()) return print_validation_error(g.error());
+    print_price_summary(g->price.value, g->price.std_error);
+    print_heston_greeks(*g);
+    return 0;
 }

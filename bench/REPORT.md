@@ -1,15 +1,15 @@
 # Monte Carlo Option Pricer — Benchmark Report (Ryzen 5 5600X)
 
 All figures below come directly from runs on this machine (`bench_pricer` and,
-for the Phase 1 C++17 baseline before retirement, `bench_baseline`). Nothing is
-estimated or extrapolated.
+for historical comparison, the Phase 1 C++17 `mcpricer` baseline and the prior
+hand-written AVX2 header-only `pricer` baseline). Nothing is estimated or
+extrapolated.
 
-> **Hardware note**: Earlier revisions of this report (through commit `755f55e`)
-> measured the C++17 `mcpricer` baseline on a 4-core / 8-thread Intel Core
-> i5-1135G7 laptop. Because cross-machine speedup comparisons are invalid, the
-> legacy C++17 `mcpricer` code was re-baselined in Phase 1 on this exact
-> **AMD Ryzen 5 5600X** before retirement so every Before vs. After comparison
-> below compares same-machine measurements under the same compiler (`g++ 16.2.0`).
+> **Same-machine note**: All three generations compared below — Legacy C++17
+> (`mcpricer` @ `755f55e`), Hand-Written AVX2 (`pricer` header-only, `g++ 16.2.0`),
+> and the current Compiled Strip-Mined C++23 Static Library (`libpricer`,
+> `clang++ 22.1.8`, zero SIMD intrinsics, zero `PRICER_FORCE_INLINE`) — were
+> measured on the exact same **AMD Ryzen 5 5600X**.
 
 ---
 
@@ -17,28 +17,34 @@ estimated or extrapolated.
 
 | Parameter | Value |
 |---|---|
-| CPU | AMD Ryzen 5 5600X 6-Core Processor (Zen 3, homogeneous `x86-64-v3`: AVX2 + FMA) |
+| CPU | AMD Ryzen 5 5600X 6-Core Processor (Zen 3, `x86-64-v3`: AVX2 + FMA) |
 | Physical cores | 6 (via `GetLogicalProcessorInformationEx` / `RelationProcessorCore`) |
 | Logical processors | 12 (SMT enabled) |
-| TSC frequency | `3.6931 GHz` (`0.27078 ns/cycle`, calibrated against `steady_clock`) |
-| Compiler | `g++ 16.2.0` (MSYS2 MinGW64, Rev3) |
-| Build system | CMake 4.4.3, Ninja generator, Release (`-O3 -march=x86-64-v3 -ffp-contract=off -fno-math-errno -fno-trapping-math -flto`) |
+| TSC frequency | `3.6931 GHz` (`0.27077 ns/cycle`, calibrated against `steady_clock`) |
+| Compiler (current) | `clang++ 22.1.8` (MSYS2 MinGW64) + `llvm-ar` + `ld.lld` + `llvm-profdata` + `compiler-rt` |
+| Build flags (current) | CMake 4.4.3, Ninja, Release (`-O3 -march=native -ffp-contract=off -fno-math-errno -fno-trapping-math`), static `libpricer` with `-fno-exceptions -fno-rtti` + ThinLTO/IPO |
+| PGO training | Held-out `pgo_train` binary (distinct spots, strikes, rates, maturities, step counts, chain sizes, and seeds from `bench_pricer`); Stage 3 enforced with `-Werror=profile-instr-unprofiled` |
+| Baseline AVX2 compiler | `g++ 16.2.0` (MSYS2 MinGW64), `-O3 -march=x86-64-v3 -ffp-contract=off -fno-math-errno -fno-trapping-math -flto` + 226 `PRICER_FORCE_INLINE` + hand-written `<immintrin.h>` AVX2 |
 | Contract (default) | European Call, `S0 = K = 100`, `r = 0.05`, `q = 0.0`, `sigma = 0.20`, `T = 1.0` |
 | Heston contract | Broadie–Kaya / Andersen Case I (`S0 = K = 100`, `r = 0.0319`, `v0 = 0.010201`, `kappa = 6.21`, `theta = 0.019`, `xi = 0.61`, `rho = -0.7`, `T = 1.0`, Feller-violating) |
 
-## Parallel & Timing Methodology
+## Parallel, Strip-Mining & Timing Methodology
 
+- **Pure C++23 L1 strip-mined SoA (`kStrip = 64`)**: All math (`fast_exp_strip`,
+  `fast_log_strip`, `fast_sincos_strip`, Cody 3-region `fast_norm_cdf_and_pdf_strip`),
+  RNG (`XoshiroStrip<64>` + Box–Muller), Black–Scholes, and Monte Carlo kernels
+  operate over `alignas(64)` L1-resident strips using standard C++23 (`std::fma`,
+  `std::bit_cast`, `std::rotl`) with zero `<immintrin.h>` intrinsics and zero
+  `double <-> int64_t` casts. `llvm-objdump` / `objdump` confirms packed AVX2+FMA
+  (`ymm`, `vfmadd*pd`, `vpaddq`, `vpsllq`) across every hot translation unit.
 - **Persistent `ThreadPool`**: spawns `pool_size - 1` `std::jthread` workers
   once outside the timed window; calling thread participates as worker 0.
-- **Physical-core pinning**: owned workers `1..5` are pinned to distinct
-  physical cores (`SetThreadAffinityMask` on Windows, `pthread_setaffinity_np`
-  on Linux); worker 0 is temporarily bound to core 0 during multi-threaded
-  `parallel_for` and unconditionally restored via RAII on return.
+  Owned workers are pinned to distinct physical cores; worker 0 is temporarily
+  bound to core 0 during multi-threaded `parallel_for` and restored via RAII.
 - **Chunk-keyed determinism & zero false sharing**: paths are partitioned into
-  fixed `4096`-path (`2048`-pair) chunks seeded from `(seed, chunk_id)` via
-  `SplitMix64` into 4-wide `Xoshiro256++ x4`. Each chunk accumulates locally in
-  AVX2 registers with a first-vector-mean pilot shift, writes once to a
-  64-byte-aligned slot, and reduces in chunk order via Chan's parallel merge.
+  fixed `4096`-path (`2048`-pair) chunks seeded from `seed ^ mix64(chunk_id * 64 + lane)`.
+  Each chunk accumulates in an 8-lane pilot-shifted `ChunkAccum`, writes once to
+  a 64-byte-aligned slot, and reduces in chunk order via Chan's parallel merge.
 - **Thermal-drift control**: all 1T vs. 6T, thread-scaling, and plain vs.
   antithetic comparisons use **round-robin** schedules across configurations
   with discarded warm-up rounds, reporting `p50`, `p95`, `p99` (and `p99.9`
@@ -46,115 +52,121 @@ estimated or extrapolated.
 
 ---
 
-## 1. Before (`mcpricer` C++17) vs. After (`pricer` C++23 / AVX2)
+## 1. Three-Way Comparison: Hand-Written AVX2 vs. Strip-Mined Auto-Vec (No PGO) vs. Auto-Vec + PGO + IPO
 
-### 1a. Black-Scholes Option Chain (`N = 16,384` calls)
+### 1a. Black-Scholes Option Chain (`N = 64, 1,024, 16,384` calls, `rdtscp`)
 
-| Kernel | Legacy C++17 (`Black_Scholes`) | Modern AVX2 SoA (`OptionChainSoA`) | Speedup |
-|---|---:|---:|---:|
-| Price only | `124.13 ns/opt` (`2.034 ms`) | `10.49 ns/opt` (`171.9 us`, `95.3 M/s`) | **11.8x** |
-| Price + 5 Greeks | `548.87 ns/opt` (`8.993 ms`) | `12.39 ns/opt` (`203.0 us`, `80.7 M/s`) | **44.3x** |
-| Implied Volatility (Halley) | *(not implemented)* | `77.28 ns/opt` (`1,266 us`, `12.9 M/s`) | — |
+| Kernel | N | Legacy C++17 | Hand-Written AVX2 Baseline (`g++ 16.2`) | Strip-Mined Auto-Vec + IPO (No PGO) | Strip-Mined Auto-Vec + PGO + IPO | PGO Gain (vs. No PGO) | PGO+IPO vs. Hand-Written AVX2 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| BS price | 64 | — | `10.64 ns/opt` | `12.21 ns/opt` | **`10.18 ns/opt`** (`98.3 M/s`) | **1.20x** | **1.05x faster** |
+| BS price + 5G | 64 | — | `12.37 ns/opt` | `14.09 ns/opt` | **`11.27 ns/opt`** (`88.7 M/s`) | **1.25x** | **1.10x faster** |
+| BS IV Halley | 64 | — | `67.31 ns/opt` | `101.13 ns/opt` | **`65.75 ns/opt`** (`15.2 M/s`) | **1.54x** | **1.02x faster** |
+| BS price | 1,024 | — | `10.43 ns/opt` | `10.20 ns/opt` | **`10.15 ns/opt`** (`98.6 M/s`) | 1.00x | **1.03x faster** |
+| BS price + 5G | 1,024 | — | `12.13 ns/opt` | `11.29 ns/opt` | **`11.18 ns/opt`** (`89.4 M/s`) | 1.01x | **1.08x faster** |
+| BS IV Halley | 1,024 | — | `71.70 ns/opt` | `112.98 ns/opt` | **`72.22 ns/opt`** (`13.9 M/s`) | **1.56x** | 0.99x (tie) |
+| BS price | 16,384 | `124.13 ns/opt` | `10.49 ns/opt` | `10.27 ns/opt` | **`10.22 ns/opt`** (`97.9 M/s`) | 1.00x | **1.03x faster** |
+| BS price + 5G | 16,384 | `548.87 ns/opt` | `12.39 ns/opt` | `11.39 ns/opt` | **`11.30 ns/opt`** (`88.5 M/s`) | 1.01x | **1.10x faster** |
+| BS IV Halley | 16,384 | *(n/a)* | `77.28 ns/opt` | `149.01 ns/opt` | **`77.24 ns/opt`** (`13.0 M/s`) | **1.93x** | **1.00x (beats AVX2)** |
 
-Full `OptionChainSoA` latency breakdown (`rdtscp`, 2000 samples for `N <= 1024`,
-500 samples for `N = 16384`):
+Full `OptionChainSoA` tail latency breakdown for **Strip-Mined Auto-Vec + PGO + IPO**:
 
 | Kernel | N | `ns/opt` | `M opt/s` | `p50 (us)` | `p95 (us)` | `p99 (us)` | `p99.9 (us)` |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| BS price (AVX2 SoA) | 64 | 10.64 | 93.94 | 0.68 | 0.75 | 0.80 | 1.05 |
-| BS price+5G (AVX2 SoA) | 64 | 12.37 | 80.86 | 0.79 | 0.79 | 0.79 | 0.87 |
-| BS IV Halley (AVX2 SoA) | 64 | 67.31 | 14.86 | 4.31 | 4.32 | 5.03 | 17.34 |
-| BS price (AVX2 SoA) | 1,024 | 10.43 | 95.88 | 10.68 | 11.78 | 13.50 | 33.56 |
-| BS price+5G (AVX2 SoA) | 1,024 | 12.13 | 82.43 | 12.42 | 13.76 | 20.77 | 43.21 |
-| BS IV Halley (AVX2 SoA) | 1,024 | 71.70 | 13.95 | 73.42 | 91.68 | 101.88 | 119.71 |
-| BS price (AVX2 SoA) | 16,384 | 10.49 | 95.29 | 171.94 | 217.39 | 240.01 | 249.61 |
-| BS price+5G (AVX2 SoA) | 16,384 | 12.39 | 80.69 | 203.04 | 260.72 | 286.41 | 321.43 |
-| BS IV Halley (AVX2 SoA) | 16,384 | 77.28 | 12.94 | 1,266.09 | 1,455.99 | 1,518.48 | 1,659.19 |
+| BS price (SoA) | 64 | 10.18 | 98.28 | 0.65 | 0.82 | 0.97 | 13.97 |
+| BS price+5G (SoA) | 64 | 11.27 | 88.72 | 0.72 | 0.73 | 0.73 | 0.91 |
+| BS IV Halley (SoA) | 64 | 65.75 | 15.21 | 4.21 | 5.23 | 5.34 | 18.12 |
+| BS price (SoA) | 1,024 | 10.15 | 98.56 | 10.39 | 13.00 | 21.15 | 35.75 |
+| BS price+5G (SoA) | 1,024 | 11.18 | 89.42 | 11.45 | 14.77 | 25.69 | 45.46 |
+| BS IV Halley (SoA) | 1,024 | 72.22 | 13.85 | 73.96 | 94.45 | 108.86 | 121.60 |
+| BS price (SoA) | 16,384 | 10.22 | 97.88 | 167.39 | 222.94 | 234.04 | 253.23 |
+| BS price+5G (SoA) | 16,384 | 11.30 | 88.51 | 185.11 | 232.19 | 262.73 | 343.80 |
+| BS IV Halley (SoA) | 16,384 | 77.24 | 12.95 | 1,265.46 | 1,467.89 | 1,509.56 | 1,549.06 |
 
-### 1b. European GBM Monte Carlo — Like-for-Like (252 steps vs. Legacy 252 steps)
+> **Why held-out PGO speeds up `BS IV Halley` by 1.93x**: without profile data,
+> Clang keeps the cold Cody Region-3 tail path and Halley bisection fallback
+> hot inside the 8-wide iterative loop. Held-out `pgo_train` profiles reveal
+> those branches are cold, allowing Clang to outline them and tighten the
+> Halley hot loop to match hand-written AVX2 (`77.24` vs. `77.28 ns/opt`).
 
-Here the new engine runs with `force_multi_step = true` (`252` steps/path) to
-isolate pure implementation speedups (AVX2 SIMD math, `Xoshiro256++ x4`, log-space
-stepping, persistent thread pool) from the 1-step algorithmic optimization:
+### 1b. European GBM Monte Carlo — Exact 1-Step (`p50`)
 
-| Mode | Paths | Threads | Legacy `ParallelEngine` | New `pricer` (252-step) | Like-for-Like Speedup |
-|---|---:|---:|---:|---:|---:|
-| Plain | 100,000 | 1T | `3001.6 ms` (`30,016 ns/p`) | `45.98 ms` (`459.8 ns/p`) | **65.3x** |
-| Plain | 100,000 | 6T | `632.7 ms` (`6,327 ns/p`) | `7.97 ms` (`79.7 ns/p`) | **79.4x** |
-| Plain | 250,000 | 1T | `7693.5 ms` (`30,774 ns/p`) | `115.28 ms` (`461.1 ns/p`) | **66.7x** |
-| Plain | 250,000 | 6T | `1495.6 ms` (`5,982 ns/p`) | `20.94 ms` (`83.7 ns/p`) | **71.4x** |
-| Antithetic | 100,000 | 1T | `1858.3 ms` (`18,583 ns/p`) | `24.56 ms` (`245.6 ns/p`) | **75.7x** |
-| Antithetic | 100,000 | 6T | `404.9 ms` (`4,049 ns/p`) | `4.32 ms` (`43.2 ns/p`) | **93.8x** |
-| Antithetic | 250,000 | 1T | `4613.4 ms` (`18,454 ns/p`) | `61.83 ms` (`247.3 ns/p`) | **74.6x** |
-| Antithetic | 250,000 | 6T | `878.1 ms` (`3,512 ns/p`) | `10.66 ms` (`42.6 ns/p`) | **82.4x** |
-| 5-Greeks + Theta | 100,000 | 1T | `7227.9 ms` (`72,279 ns/p`) | `53.64 ms` (`536.4 ns/p`) | **134.8x** |
-| 5-Greeks + Theta | 100,000 | 6T | `1402.6 ms` (`14,026 ns/p`) | `9.46 ms` (`94.6 ns/p`) | **148.3x** |
-| 5-Greeks + Theta | 250,000 | 1T | `16957.7 ms` (`67,831 ns/p`) | `133.79 ms` (`535.2 ns/p`) | **126.7x** |
-| 5-Greeks + Theta | 250,000 | 6T | `2937.6 ms` (`11,750 ns/p`) | `23.54 ms` (`94.2 ns/p`) | **124.8x** |
+| Workload | Paths | Thr | Hand-Written AVX2 Baseline | Strip-Mined Auto-Vec + IPO (No PGO) | Strip-Mined Auto-Vec + PGO + IPO | Throughput (PGO+IPO) | PGO+IPO vs. Hand-Written AVX2 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| GBM 1-step Plain | 100,000 | 1T | `0.410 ms` | `0.296 ms` | `0.328 ms` | `305.0 M/s` | **1.25x faster** |
+| GBM 1-step Plain | 100,000 | 6T | `0.093 ms` | `0.066 ms` | `0.078 ms` | `1,288.7 M/s` | **1.19x faster** |
+| GBM 1-step Antithetic | 100,000 | 6T | `0.052 ms` | `0.035 ms` | `0.041 ms` | `2,451.0 M/s` | **1.27x faster** |
+| GBM 1-step Plain | 1,000,000 | 1T | `4.006 ms` | `3.076 ms` | **`2.989 ms`** | `334.5 M/s` | **1.34x faster** |
+| GBM 1-step Plain | 1,000,000 | 6T | `0.761 ms` | `0.581 ms` | **`0.568 ms`** | `1,759.9 M/s` | **1.34x faster** |
+| GBM 1-step Antithetic | 1,000,000 | 6T | `0.525 ms` | `0.326 ms` | **`0.320 ms`** | `3,125.0 M/s` | **1.64x faster** |
+| GBM 1-step Plain | 10,000,000 | 1T | `40.486 ms` | `31.350 ms` | **`30.708 ms`** | `325.7 M/s` | **1.32x faster** |
+| GBM 1-step Plain | 10,000,000 | 6T | `6.751 ms` | `5.123 ms` | **`4.872 ms`** | **`2,052.5 M/s`** | **1.39x faster** |
+| GBM 1-step Antithetic | 10,000,000 | 1T | — | `16.762 ms` | **`16.545 ms`** | `604.4 M/s` | — |
+| GBM 1-step Antithetic | 10,000,000 | 6T | `4.515 ms` | `2.806 ms` | **`2.742 ms`** | **`3,646.6 M/s`** | **1.65x faster** |
+| GBM 1-step 5-Greeks | 100,000 | 6T | `0.197 ms` | `0.288 ms` | `0.253 ms` | `394.9 M/s` | 0.78x |
+| GBM 1-step 5-Greeks | 250,000 | 6T | `0.498 ms` | `0.662 ms` | `0.664 ms` | `376.4 M/s` | 0.75x |
+| GBM 1-step 5-Greeks | 1,000,000 | 6T | `1.590 ms` | `2.315 ms` | `2.279 ms` | `438.8 M/s` | 0.70x |
 
-*(Legacy single-threaded `MonteCarloEngine` without `ParallelEngine` ran 100k × 252
-in `1786.7 ms`, so the new 1T 252-step engine is **38.9x** faster than legacy
-serial and **65.3x** faster than legacy 1T `ParallelEngine`.)*
+*(1-step plain/antithetic gains 1.32–1.65x over the 4-wide hand-written AVX2
+baseline because L1 strip-mined `XoshiroStrip<64>` + decoupled `fast_log_strip`
+/ `fast_sincos_strip` / `fast_exp_scaled_strip` eliminate cross-stage YMM
+register spills. On 1-step 5-Greeks, the three extra `exp` strips for base +
+CRN Theta bumps spill slightly more L1 traffic than hand-fused 4-wide AVX2
+registers, leaving hand-written AVX2 ~1.3x faster on that specific kernel.)*
 
-### 1c. European GBM Monte Carlo — Algorithmic (Exact 1-Step)
+### 1c. European GBM Monte Carlo — Like-for-Like 252-Step (`p50`)
 
-For path-independent European options under GBM, Branch A samples terminal spot
-$S_T$ directly in a single step:
-
-| Workload | Paths | Threads | `p50 (ms)` | `p95 (ms)` | `p99 (ms)` | `ns/path` | `M paths/s` | Speedup vs. Legacy 252-step |
+| Mode | Paths | Thr | Legacy C++17 | Hand-Written AVX2 Baseline | Strip-Mined Auto-Vec + IPO (No PGO) | Strip-Mined Auto-Vec + PGO + IPO | PGO Gain | PGO+IPO vs. Legacy C++17 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| GBM 1-step Plain | 100,000 | 1T | 0.410 | 0.483 | 0.535 | 4.10 | 244.0 | ~7,320x |
-| GBM 1-step Plain | 100,000 | 6T | 0.093 | 1.688 | 2.154 | 0.93 | 1,073.0 | ~6,800x |
-| GBM 1-step Antithetic | 100,000 | 6T | 0.052 | 0.099 | 0.165 | 0.52 | 1,938.0 | ~7,790x |
-| GBM 1-step Plain | 1,000,000 | 1T | 4.006 | 4.170 | 4.214 | 4.01 | 249.7 | — |
-| GBM 1-step Plain | 1,000,000 | 6T | 0.761 | 0.889 | 0.891 | 0.76 | 1,314.2 | — |
-| GBM 1-step Antithetic | 1,000,000 | 6T | 0.525 | 2.590 | 2.762 | 0.53 | 1,903.3 | — |
-| GBM 1-step Plain | 10,000,000 | 1T | 40.486 | 41.108 | 41.211 | 4.05 | 247.0 | — |
-| GBM 1-step Plain | 10,000,000 | 6T | 6.751 | 7.309 | 7.337 | 0.68 | **1,481.4** | — |
-| GBM 1-step Antithetic | 10,000,000 | 6T | 4.515 | 4.920 | 4.978 | 0.45 | **2,214.6** | — |
-| GBM 1-step 5-Greeks | 100,000 | 6T | 0.197 | 0.234 | 0.270 | 1.98 | 506.3 | ~7,120x |
-| GBM 1-step 5-Greeks | 250,000 | 6T | 0.498 | 0.544 | 0.551 | 1.99 | 501.6 | ~5,900x |
-| GBM 1-step 5-Greeks | 1,000,000 | 6T | 1.590 | 2.692 | 2.844 | 1.59 | 628.8 | — |
-
-*(Note: on sub-millisecond 6T runs like 100k 1-step, occasional OS timer-tick
-preemptions explain why `p99` reaches ~1–2 ms while `p50` is `0.05–0.09 ms`.)*
+| Plain | 100,000 | 1T | `3,001.6 ms` | `45.98 ms` | `46.04 ms` | `47.38 ms` | 0.97x | **63.4x** |
+| Plain | 100,000 | 6T | `632.7 ms` | `7.97 ms` | `8.24 ms` | `8.02 ms` | 1.03x | **78.9x** |
+| Plain | 250,000 | 1T | `7,693.5 ms` | `115.28 ms` | `116.82 ms` | `118.86 ms` | 0.98x | **64.7x** |
+| Plain | 250,000 | 6T | `1,495.6 ms` | `20.94 ms` | `19.28 ms` | `19.82 ms` | 0.97x | **75.4x** |
+| Plain | 1,000,000 | 1T | — | `468.13 ms` | `466.83 ms` | **`465.42 ms`** | 1.00x | — |
+| Plain | 1,000,000 | 6T | — | `76.10 ms` | `73.66 ms` | **`75.28 ms`** | 0.98x | — |
+| Antithetic | 100,000 | 1T | `1,858.3 ms` | `24.56 ms` | `24.31 ms` | **`23.70 ms`** | 1.03x | **78.4x** |
+| Antithetic | 100,000 | 6T | `404.9 ms` | `4.32 ms` | `4.30 ms` | `4.61 ms` | 0.93x | **87.9x** |
+| Antithetic | 250,000 | 1T | `4,613.4 ms` | `61.83 ms` | `60.92 ms` | **`58.36 ms`** | 1.04x | **79.0x** |
+| Antithetic | 250,000 | 6T | `878.1 ms` | `10.66 ms` | `10.21 ms` | `10.30 ms` | 0.99x | **85.2x** |
+| Antithetic | 1,000,000 | 1T | — | — | `243.35 ms` | **`237.55 ms`** | 1.02x | — |
+| Antithetic | 1,000,000 | 6T | — | — | `43.01 ms` | **`38.09 ms`** (`26.25 M/s`) | **1.13x** | — |
+| 5-Greeks + Theta | 100,000 | 1T | `7,227.9 ms` | `53.64 ms` | `59.15 ms` | **`50.99 ms`** | **1.16x** | **141.7x** |
+| 5-Greeks + Theta | 100,000 | 6T | `1,402.6 ms` | `9.46 ms` | `10.55 ms` | **`9.44 ms`** | **1.12x** | **148.6x** |
+| 5-Greeks + Theta | 250,000 | 1T | `16,957.7 ms` | `133.79 ms` | `147.82 ms` | **`129.89 ms`** | **1.14x** | **130.6x** |
+| 5-Greeks + Theta | 250,000 | 6T | `2,937.6 ms` | `23.54 ms` | `24.30 ms` | `24.48 ms` | 0.99x | **120.0x** |
 
 ---
 
-## 2. Multi-Core Scaling & Exact Bitwise Reproducibility
+## 2. Multi-Core Scaling & Exact 0-ULP Bitwise Reproducibility
 
 Measured at `N = 1,000,000` paths × `252` steps (round-robin across `1, 2, 4, 6`
-threads on a single pinned `ThreadPool`, 1 warm-up + 5 measured rounds):
+threads on a single pinned `ThreadPool`, 1 warm-up + 5 measured rounds, **Clang
+Strip-Mined Auto-Vec + PGO + IPO**):
 
 ### GBM 252-step Plain (`N = 1,000,000`)
 
 | Threads | `p50 (ms)` | Speedup `T1/Tp` | Efficiency | Spread (min–max / p50) | Price | Bitwise equal vs. 1T |
 |---:|---:|---:|---:|---:|---:|---|
-| 1 | 468.130 | 1.00x | 1.000 | 2.40% | `10.467102597230` | YES |
-| 2 | 230.210 | 2.03x | 1.017 | 10.64% | `10.467102597230` | YES |
-| 4 | 113.231 | 4.13x | 1.034 | 6.75% | `10.467102597230` | YES |
-| 6 | 76.103 | **6.15x** | 1.025 | 6.09% | `10.467102597230` | YES |
+| 1 | 466.196 | 1.00x | 1.000 | 3.69% | `10.472211882150` | YES |
+| 2 | 222.552 | 2.09x | 1.047 | 3.94% | `10.472211882150` | YES |
+| 4 | 111.554 | 4.18x | 1.045 | 1.73% | `10.472211882150` | YES |
+| 6 | 75.712 | **6.16x** | 1.026 | 6.07% | `10.472211882150` | YES |
 
 ### Heston Full Truncation Euler 252-step Plain (`N = 1,000,000`, Broadie–Kaya Case I)
 
 | Threads | `p50 (ms)` | Speedup `T1/Tp` | Efficiency | Spread (min–max / p50) | Price | Bitwise equal vs. 1T |
 |---:|---:|---:|---:|---:|---:|---|
-| 1 | 977.737 | 1.00x | 1.000 | 2.09% | `6.810687825788` | YES |
-| 2 | 470.784 | 2.08x | 1.038 | 2.23% | `6.810687825788` | YES |
-| 4 | 238.101 | 4.11x | 1.027 | 2.92% | `6.810687825788` | YES |
-| 6 | 160.162 | **6.10x** | 1.017 | 1.88% | `6.810687825788` | YES |
+| 1 | 1,022.905 | 1.00x | 1.000 | 3.60% | `6.808723343031` | YES |
+| 2 | 496.567 | 2.06x | 1.030 | 2.40% | `6.808723343031` | YES |
+| 4 | 247.585 | 4.13x | 1.033 | 8.11% | `6.808723343031` | YES |
+| 6 | 172.776 | **5.92x** | 0.987 | 13.59% | `6.808723343031` | YES |
 
-**Notes on the scaling numbers**:
-- Both workloads clear the `>= 4.8x` 6-core scaling target by a wide margin.
-- The ~1–3% efficiency reading above `1.00` is not genuine superlinear cache
-  scaling; it is measurement/scheduling noise (2–6% spread) combined with the
-  fact that `1T` executes inline without `CallerAffinityGuard` pinning the
-  calling thread while `2T/4T/6T` pin workers to distinct physical cores. In
-  Section 1b's separate 1T/6T run (`N = 1,000,000` GBM 252-step), 1T ran in
-  `460.53 ms` and 6T in `79.85 ms` (`5.77x`, `96.1%` efficiency).
+**Notes on scaling & determinism:**
 - Both `price` and `std_error` are **bitwise identical** across `1, 2, 4, 6`
-  threads (0 ULP difference), eliminating the 4–32 ULP floating-point
-  reduction-order drift noted in the earlier C++17 report.
+  threads (0 ULP difference), and also **bitwise identical** between the No-PGO
+  and PGO+IPO builds (strict IEEE-754 with `-ffp-contract=off`).
+- Individual point estimates differ slightly (within 1 SE) from the prior 4-lane
+  AVX2 baseline because chunk seeding now maps 64 SoA lanes (`chunk_id * 64 + lane`)
+  and `ChunkAccum` uses 8 pilot-shifted accumulator lanes.
 
 ---
 
@@ -162,64 +174,64 @@ threads on a single pinned `ThreadPool`, 1 warm-up + 5 measured rounds):
 
 ### Exotics under GBM (`100,000` paths × `252` steps, 1T vs. 6T)
 
-| Exotic | Thr | Price | SE | `p50 (ms)` | `p99 (ms)` | `ns/path` | `M paths/s` | Speedup |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Geometric Asian Call | 1T | 5.58553 | 0.02451 | 47.271 | 48.326 | 472.7 | 2.115 | 1.00x |
-| Geometric Asian Call | 6T | 5.58553 | 0.02451 | 7.982 | 9.457 | 79.8 | 12.528 | 5.92x |
-| Arithmetic Asian Call | 1T | 5.80247 | 0.02539 | 79.238 | 81.141 | 792.4 | 1.262 | 1.00x |
-| Arithmetic Asian Call | 6T | 5.80247 | 0.02539 | 13.805 | 13.991 | 138.0 | 7.244 | 5.74x |
-| Barrier UpOut Call (`B=130`) | 1T | 3.55610 | 0.02009 | 48.223 | 49.824 | 482.2 | 2.074 | 1.00x |
-| Barrier UpOut Call (`B=130`) | 6T | 3.55610 | 0.02009 | 8.240 | 9.738 | 82.4 | 12.136 | 5.85x |
-| Lookback Fixed Call | 1T | 18.38137 | 0.04880 | 48.226 | 50.365 | 482.3 | 2.074 | 1.00x |
-| Lookback Fixed Call | 6T | 18.38137 | 0.04880 | 8.112 | 9.166 | 81.1 | 12.327 | 5.94x |
-| Lookback Floating Call | 1T | 16.63751 | 0.04622 | 49.041 | 49.853 | 490.4 | 2.039 | 1.00x |
-| Lookback Floating Call | 6T | 16.63751 | 0.04622 | 8.014 | 8.284 | 80.1 | 12.479 | 6.12x |
+| Exotic | Thr | Price | SE | Hand-Written AVX2 `p50` | Auto-Vec + IPO (No PGO) `p50` | Auto-Vec + PGO + IPO `p50` | `ns/path` (PGO+IPO) | `M paths/s` (PGO+IPO) | 6T Speedup |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Geometric Asian Call | 1T | 5.56169 | 0.02440 | `47.27 ms` | `53.91 ms` | `52.01 ms` | 520.1 | 1.923 | 1.00x |
+| Geometric Asian Call | 6T | 5.56169 | 0.02440 | `7.98 ms` | `9.94 ms` | `9.88 ms` | 98.8 | 10.122 | 5.26x |
+| Arithmetic Asian Call | 1T | 5.77846 | 0.02527 | `79.24 ms` | `72.99 ms` | **`74.50 ms`** | 745.0 | 1.342 | 1.00x |
+| Arithmetic Asian Call | 6T | 5.77846 | 0.02527 | `13.81 ms` | `12.67 ms` | **`12.54 ms`** | 125.4 | **7.975** | 5.94x |
+| Barrier UpOut Call (`B=130`) | 1T | 3.60209 | 0.02025 | `48.22 ms` | `49.36 ms` | `48.98 ms` | 489.8 | 2.042 | 1.00x |
+| Barrier UpOut Call (`B=130`) | 6T | 3.60209 | 0.02025 | `8.24 ms` | `8.48 ms` | `8.63 ms` | 86.3 | 11.584 | 5.67x |
+| Lookback Fixed Call | 1T | 18.35986 | 0.04851 | `48.23 ms` | `56.19 ms` | `56.60 ms` | 566.0 | 1.767 | 1.00x |
+| Lookback Fixed Call | 6T | 18.35986 | 0.04851 | `8.11 ms` | `10.72 ms` | `10.32 ms` | 103.2 | 9.687 | 5.48x |
+| Lookback Floating Call | 1T | 16.66133 | 0.04607 | `49.04 ms` | `56.51 ms` | `56.95 ms` | 569.5 | 1.756 | 1.00x |
+| Lookback Floating Call | 6T | 16.66133 | 0.04607 | `8.01 ms` | `10.08 ms` | `10.01 ms` | 100.1 | 9.991 | 5.69x |
 
-Note how Geometric Asian, Barrier, and both Lookbacks run at essentially
-identical speed (~8.0 ms on 6T, `12.1–12.5 M paths/s`) because all three track
-state 100% in log-space and call `exp_avx2` only once at expiry; Arithmetic
-Asian calls `exp_avx2` at every monitoring step (`needs_spot_per_step = true`)
-and takes `13.8 ms` (`7.24 M paths/s`).
+*(Arithmetic Asian runs **10% faster** than hand-written AVX2 because the
+strip-mined `fast_exp_strip<64>` pass amortizes exponentiation cleanly in L1;
+Geometric Asian and Lookbacks pay a small L1 load/store cost on the extra state
+strip compared to register-resident 4-wide AVX2.)*
 
 ### Heston Full Truncation Euler (`252` steps, Broadie–Kaya Case I, exact COS price `6.8061`)
 
-| Mode | Paths | Thr | Price | SE | `p50 (ms)` | `p99 (ms)` | `ns/path` | `M paths/s` | Speedup |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Heston Plain | 100,000 | 1T | 6.79334 | 0.02341 | 97.585 | 99.749 | 975.9 | 1.025 | 1.00x |
-| Heston Plain | 100,000 | 6T | 6.79334 | 0.02341 | 16.738 | 17.590 | 167.4 | 5.974 | 5.83x |
-| Heston Antithetic | 100,000 | 1T | 6.76877 | 0.01738 | 53.407 | 55.178 | 534.1 | 1.872 | 1.00x |
-| Heston Antithetic | 100,000 | 6T | 6.76877 | 0.01738 | 9.215 | 9.561 | 92.2 | 10.852 | 5.80x |
-| Heston Plain | 1,000,000 | 1T | 6.81069 | 0.00743 | 993.889 | 998.676 | 993.9 | 1.006 | 1.00x |
-| Heston Plain | 1,000,000 | 6T | 6.81069 | 0.00743 | 161.683 | 166.696 | 161.7 | 6.185 | 6.15x |
-| Heston Antithetic | 1,000,000 | 1T | 6.80668 | 0.00551 | 556.180 | 558.745 | 556.2 | 1.798 | 1.00x |
-| Heston Antithetic | 1,000,000 | 6T | 6.80668 | 0.00551 | 88.676 | 92.593 | 88.7 | **11.277** | 6.27x |
+| Mode | Paths | Thr | Price | SE | Hand-Written AVX2 `p50` | Auto-Vec + IPO (No PGO) `p50` | Auto-Vec + PGO + IPO `p50` | PGO Gain | `M paths/s` (PGO+IPO) | 6T Speedup |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Heston Plain | 100,000 | 1T | 6.80669 | 0.02350 | `97.59 ms` | `105.79 ms` | `103.07 ms` | 1.03x | 0.970 | 1.00x |
+| Heston Plain | 100,000 | 6T | 6.80669 | 0.02350 | `16.74 ms` | `21.66 ms` | **`18.08 ms`** | **1.20x** | 5.530 | 5.70x |
+| Heston Antithetic | 100,000 | 1T | 6.79784 | 0.01746 | `53.41 ms` | `60.33 ms` | **`57.58 ms`** | 1.05x | 1.737 | 1.00x |
+| Heston Antithetic | 100,000 | 6T | 6.79784 | 0.01746 | `9.22 ms` | `12.09 ms` | **`10.13 ms`** | **1.19x** | 9.868 | 5.68x |
+| Heston Plain | 1,000,000 | 1T | 6.80872 | 0.00743 | `993.89 ms` | `1,087.18 ms` | **`1,037.48 ms`** | 1.05x | 0.964 | 1.00x |
+| Heston Plain | 1,000,000 | 6T | 6.80872 | 0.00743 | `161.68 ms` | `226.70 ms` | **`177.99 ms`** | **1.27x** | 5.618 | 5.83x |
+| Heston Antithetic | 1,000,000 | 1T | 6.81156 | 0.00551 | `556.18 ms` | `583.93 ms` | `585.56 ms` | 1.00x | 1.708 | 1.00x |
+| Heston Antithetic | 1,000,000 | 6T | 6.81156 | 0.00551 | `88.68 ms` | `101.93 ms` | `102.28 ms` | 1.00x | 9.777 | 5.72x |
 
 ---
 
 ## 4. Equal-Work Antithetic Strike Sweep
 
 `250,000` antithetic pairs (`= 500,000` simulated paths) vs. `500,000` plain
-paths, 6 threads, round-robin (2 warm-up + 7 measured rounds):
+paths, 6 threads, round-robin (2 warm-up + 7 measured rounds, **Clang
+Auto-Vec + PGO + IPO**):
 
 ### Exact 1-Step European GBM
 
 | Strike | SE plain | SE anti | `var_ratio` | Implied `rho` | `time_ratio` (`t_anti/t_plain`) | Efficiency |
 |---:|---:|---:|---:|---:|---:|---:|
-| 60 | 0.028563 | 0.005807 | 24.19 | -0.959 | 0.64 | **37.63x** |
-| 80 | 0.027129 | 0.009167 | 8.76 | -0.886 | 0.63 | **13.98x** |
-| 100 | 0.020853 | 0.014685 | 2.02 | -0.504 | 0.60 | **3.35x** |
-| 120 | 0.012305 | 0.011349 | 1.18 | -0.149 | 0.63 | **1.85x** |
-| 140 | 0.006036 | 0.005873 | 1.06 | -0.053 | 0.68 | **1.56x** |
+| 60 | 0.028564 | 0.005815 | 24.13 | -0.959 | 0.55 | **43.86x** |
+| 80 | 0.027129 | 0.009183 | 8.73 | -0.885 | 0.56 | **15.71x** |
+| 100 | 0.020856 | 0.014702 | 2.01 | -0.503 | 0.56 | **3.61x** |
+| 120 | 0.012312 | 0.011365 | 1.17 | -0.148 | 0.56 | **2.10x** |
+| 140 | 0.006045 | 0.005880 | 1.06 | -0.054 | 0.52 | **2.04x** |
 
 ### 252-Step European GBM
 
 | Strike | SE plain | SE anti | `var_ratio` | Implied `rho` | `time_ratio` (`t_anti/t_plain`) | Efficiency |
 |---:|---:|---:|---:|---:|---:|---:|
-| 60 | 0.028573 | 0.005844 | 23.91 | -0.958 | 0.54 | **44.04x** |
-| 80 | 0.027133 | 0.009219 | 8.66 | -0.885 | 0.54 | **16.02x** |
-| 100 | 0.020865 | 0.014736 | 2.00 | -0.501 | 0.53 | **3.77x** |
-| 120 | 0.012326 | 0.011397 | 1.17 | -0.145 | 0.54 | **2.18x** |
-| 140 | 0.006062 | 0.005928 | 1.05 | -0.044 | 0.53 | **1.96x** |
+| 60 | 0.028558 | 0.005817 | 24.10 | -0.959 | 0.57 | **42.49x** |
+| 80 | 0.027120 | 0.009196 | 8.70 | -0.885 | 0.52 | **16.76x** |
+| 100 | 0.020847 | 0.014728 | 2.00 | -0.501 | 0.51 | **3.89x** |
+| 120 | 0.012306 | 0.011382 | 1.17 | -0.144 | 0.50 | **2.36x** |
+| 140 | 0.006031 | 0.005887 | 1.05 | -0.047 | 0.52 | **2.01x** |
 
 ---
 
@@ -230,13 +242,13 @@ closed-form reference **10.4505835722**):
 
 | N | Mean MC price | Bias vs. BS | Observed SE (24 reps) | Engine SE (single run) |
 |---:|---:|---:|---:|---:|
-| 1,000 | 10.5331208 | +0.0825372 | 0.4213513 | 0.4519622 |
-| 10,000 | 10.3948431 | -0.0557405 | 0.1376817 | 0.1489339 |
-| 100,000 | 10.4433309 | -0.0072526 | 0.0320505 | 0.0466049 |
-| 1,000,000 | 10.4546710 | +0.0040874 | 0.0135344 | 0.0147535 |
+| 1,000 | 10.4474942 | -0.0030894 | 0.4187929 | 0.4781687 |
+| 10,000 | 10.4332591 | -0.0173245 | 0.1547591 | 0.1483904 |
+| 100,000 | 10.4500503 | -0.0005333 | 0.0545695 | 0.0466424 |
+| 1,000,000 | 10.4487376 | -0.0018460 | 0.0144135 | 0.0147296 |
 
-- Least-squares fit of `log(SE)` on `log(N)`: **slope = -0.5113** (theoretical
-  `-0.5000`), **`R^2 = 0.991398`**.
+- Least-squares fit of `log(SE)` on `log(N)`: **slope = -0.4842** (theoretical
+  `-0.5000`), **`R^2 = 0.995019`**.
 - Verdict: empirical cross-replication standard error tracks the engine's
   internal error bar and decays at `N^-0.5`, with no evidence of correlated
-  streams across seeds or chunks.
+  streams across seeds, chunks, or the 64 SoA RNG lanes.

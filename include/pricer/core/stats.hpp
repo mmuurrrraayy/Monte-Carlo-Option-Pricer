@@ -2,10 +2,7 @@
 #define PRICER_CORE_STATS_HPP
 
 #include "pricer/core/types.hpp"
-#include "pricer/simd/vec4d.hpp"
 
-#include <algorithm>
-#include <cmath>
 #include <cstddef>
 #include <span>
 
@@ -18,87 +15,24 @@ struct WorkerAccum {
     double m2 = 0.0;
 };
 
-// Shifts samples by the first observation's mean to prevent cancellation in
-// sum_d2 - sum_d^2 / n when mean^2 >> var.
-class ChunkAccum {
+// Shifts samples by a pilot mean to prevent cancellation in sum_d2 - sum_d^2 / n
+// when mean^2 >> var. Uses 8 independent accumulation lanes so inner loops
+// auto-vectorize cleanly without -ffast-math while preserving fixed 0..7 reduction.
+class alignas(64) ChunkAccum {
 public:
-    ChunkAccum() noexcept
-        : sum_d_(Vec4d::zero()),
-          sum_d2_(Vec4d::zero()),
-          shift_v_(Vec4d::zero()) {}
+    static constexpr std::size_t kAccumLanes = 8;
 
-    PRICER_FORCE_INLINE void add_vec(Vec4d x) noexcept {
-        if (!has_shift_) [[unlikely]] {
-            shift_ = 0.25 * hsum(x);
-            shift_v_ = Vec4d::splat(shift_);
-            has_shift_ = true;
-        }
-        const Vec4d d = x - shift_v_;
-        sum_d_ += d;
-        sum_d2_ = fma(d, d, sum_d2_);
-        n_ += 4;
-    }
+    ChunkAccum() noexcept = default;
 
-    inline void add_partial(Vec4d x, std::size_t lanes) noexcept {
-        if (lanes == 0) {
-            return;
-        }
-        if (lanes >= 4) {
-            add_vec(x);
-            return;
-        }
-        alignas(32) double tmp[4];
-        x.store_aligned(tmp);
-        if (!has_shift_) {
-            double s = 0.0;
-            for (std::size_t k = 0; k < lanes; ++k) {
-                s += tmp[k];
-            }
-            shift_ = s / static_cast<double>(lanes);
-            shift_v_ = Vec4d::splat(shift_);
-            has_shift_ = true;
-        }
-        for (std::size_t k = 0; k < lanes; ++k) {
-            const double d = tmp[k] - shift_;
-            tail_sum_d_ += d;
-            tail_sum_d2_ += d * d;
-        }
-        n_ += lanes;
-    }
+    void add_full_strip(const double* PRICER_RESTRICT x) noexcept;
+    void add_partial(const double* PRICER_RESTRICT x, std::size_t count) noexcept;
+    void add_scalar(double x) noexcept;
 
-    inline void add_scalar(double x) noexcept {
-        if (!has_shift_) {
-            shift_ = x;
-            shift_v_ = Vec4d::splat(shift_);
-            has_shift_ = true;
-        }
-        const double d = x - shift_;
-        tail_sum_d_ += d;
-        tail_sum_d2_ += d * d;
-        ++n_;
-    }
-
-    [[nodiscard]] inline WorkerAccum finalize() const noexcept {
-        if (n_ == 0) {
-            return WorkerAccum{};
-        }
-        const double sd = hsum(sum_d_) + tail_sum_d_;
-        const double sd2 = hsum(sum_d2_) + tail_sum_d2_;
-        const double dn = static_cast<double>(n_);
-        const double mean = shift_ + sd / dn;
-        const double raw_m2 = sd2 - (sd * sd) / dn;
-        const double m2 = (raw_m2 < 0.0) ? 0.0 : raw_m2;
-        return WorkerAccum{
-            .n = n_,
-            .mean = mean,
-            .m2 = m2,
-        };
-    }
+    [[nodiscard]] WorkerAccum finalize() const noexcept;
 
 private:
-    Vec4d sum_d_;
-    Vec4d sum_d2_;
-    Vec4d shift_v_;
+    alignas(64) double sum_d_[kAccumLanes]{};
+    alignas(64) double sum_d2_[kAccumLanes]{};
     double shift_ = 0.0;
     double tail_sum_d_ = 0.0;
     double tail_sum_d2_ = 0.0;
@@ -107,78 +41,21 @@ private:
 };
 
 // Chan (1979) parallel variance merge.
-[[nodiscard]] inline WorkerAccum merge_chan(const WorkerAccum& a,
-                                            const WorkerAccum& b) noexcept {
-    if (a.n == 0) return b;
-    if (b.n == 0) return a;
-    const std::size_t n = a.n + b.n;
-    const double delta = b.mean - a.mean;
-    const double na = static_cast<double>(a.n);
-    const double nb = static_cast<double>(b.n);
-    const double dn = static_cast<double>(n);
-    return WorkerAccum{
-        .n = n,
-        .mean = a.mean + delta * (nb / dn),
-        .m2 = a.m2 + b.m2 + delta * delta * (na * nb / dn),
-    };
-}
+[[nodiscard]] WorkerAccum merge_chan(const WorkerAccum& a,
+                                     const WorkerAccum& b) noexcept;
 
-[[nodiscard]] inline WorkerAccum reduce_accum(std::span<const WorkerAccum> chunks) noexcept {
-    WorkerAccum total{};
-    for (const WorkerAccum& c : chunks) {
-        total = merge_chan(total, c);
-    }
-    return total;
-}
+[[nodiscard]] WorkerAccum reduce_accum(std::span<const WorkerAccum> chunks) noexcept;
 
 // reported_paths lets antithetic runs report 2 * pairs while SE uses n = pairs.
-[[nodiscard]] inline PricingResult to_pricing_result(
-    const WorkerAccum& acc, std::size_t reported_paths = 0) noexcept {
-    constexpr double kZ95 = 1.959963984540054;
-    const std::size_t paths = (reported_paths != 0) ? reported_paths : acc.n;
-    if (acc.n == 0) {
-        return PricingResult{};
-    }
-    const double var = (acc.n > 1)
-        ? (acc.m2 / static_cast<double>(acc.n - 1))
-        : 0.0;
-    const double se = (acc.n > 1)
-        ? std::sqrt(var / static_cast<double>(acc.n))
-        : 0.0;
-    return PricingResult{
-        .price = acc.mean,
-        .std_error = se,
-        .ci_low = acc.mean - kZ95 * se,
-        .ci_high = acc.mean + kZ95 * se,
-        .variance = var,
-        .paths = paths,
-    };
-}
+[[nodiscard]] PricingResult to_pricing_result(const WorkerAccum& acc,
+                                              std::size_t reported_paths = 0) noexcept;
 
-[[nodiscard]] inline PricingResult reduce_chunks(
-    std::span<const WorkerAccum> chunks, std::size_t reported_paths = 0) noexcept {
-    return to_pricing_result(reduce_accum(chunks), reported_paths);
-}
+[[nodiscard]] PricingResult reduce_chunks(std::span<const WorkerAccum> chunks,
+                                          std::size_t reported_paths = 0) noexcept;
 
-[[nodiscard]] inline GreekEstimate to_greek_estimate(const WorkerAccum& acc) noexcept {
-    if (acc.n == 0) {
-        return GreekEstimate{};
-    }
-    const double var = (acc.n > 1)
-        ? (acc.m2 / static_cast<double>(acc.n - 1))
-        : 0.0;
-    const double se = (acc.n > 1)
-        ? std::sqrt(var / static_cast<double>(acc.n))
-        : 0.0;
-    return GreekEstimate{
-        .value = acc.mean,
-        .std_error = se,
-    };
-}
+[[nodiscard]] GreekEstimate to_greek_estimate(const WorkerAccum& acc) noexcept;
 
-[[nodiscard]] inline GreekEstimate reduce_greek(std::span<const WorkerAccum> chunks) noexcept {
-    return to_greek_estimate(reduce_accum(chunks));
-}
+[[nodiscard]] GreekEstimate reduce_greek(std::span<const WorkerAccum> chunks) noexcept;
 
 } // namespace pricer
 

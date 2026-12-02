@@ -1,16 +1,4 @@
-#include "cpuid_guard.hpp"
-
-#include "pricer/core/types.hpp"
-#include "pricer/engines/black_scholes.hpp"
-#include "pricer/engines/monte_carlo.hpp"
-#include "pricer/engines/thread_pool.hpp"
-#include "pricer/models/gbm.hpp"
-#include "pricer/models/heston.hpp"
-#include "pricer/payoffs/asian.hpp"
-#include "pricer/payoffs/barrier.hpp"
-#include "pricer/payoffs/european.hpp"
-#include "pricer/payoffs/lookback.hpp"
-#include "pricer/simd/xoshiro_avx2.hpp"
+#include "pricer/pricer.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -24,12 +12,6 @@
 #include <thread>
 #include <vector>
 
-#if defined(_MSC_VER)
-#include <intrin.h>
-#else
-#include <x86intrin.h>
-#endif
-
 #if defined(PRICER_USE_GOOGLE_BENCHMARK)
 #include <benchmark/benchmark.h>
 #endif
@@ -40,26 +22,37 @@ using namespace pricer;
 
 // Compiler barrier / sink to prevent dead-code elimination without fencing.
 template <typename T>
-PRICER_FORCE_INLINE void do_not_optimize(const T& value) noexcept {
-#if defined(_MSC_VER)
-    static volatile double sink = 0.0;
-    sink = static_cast<double>(value);
-    _ReadWriteBarrier();
-#else
+inline void do_not_optimize(const T& value) noexcept {
     asm volatile("" : : "r,m"(value) : "memory");
+}
+
+inline void bench_cpu_relax() noexcept {
+#if defined(__x86_64__) || defined(__i386__)
+    asm volatile("pause" ::: "memory");
+#elif defined(__aarch64__) || defined(__arm__)
+    asm volatile("yield" ::: "memory");
+#else
+    std::this_thread::yield();
 #endif
 }
 
-PRICER_FORCE_INLINE std::uint64_t read_tsc_end() noexcept {
-    unsigned int aux = 0;
-    return __rdtscp(&aux);
+inline std::uint64_t read_tsc_end() noexcept {
+#if defined(__x86_64__) || defined(__i386__)
+    std::uint32_t lo = 0;
+    std::uint32_t hi = 0;
+    asm volatile("rdtscp" : "=a"(lo), "=d"(hi) : : "rcx");
+    return (static_cast<std::uint64_t>(hi) << 32) | static_cast<std::uint64_t>(lo);
+#else
+    return static_cast<std::uint64_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+#endif
 }
 
 double calibrate_ns_per_cycle() {
     const auto t0 = std::chrono::steady_clock::now();
     const std::uint64_t c0 = read_tsc_end();
     while (std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < 0.025) {
-        _mm_pause();
+        bench_cpu_relax();
     }
     const std::uint64_t c1 = read_tsc_end();
     const auto t1 = std::chrono::steady_clock::now();
@@ -68,17 +61,7 @@ double calibrate_ns_per_cycle() {
 }
 
 std::string cpu_brand() {
-#if defined(_WIN32) && defined(_MSC_VER)
-    int regs[4] = {0, 0, 0, 0};
-    char brand[49] = {0};
-    __cpuid(regs, static_cast<int>(0x80000000u));
-    if (static_cast<unsigned>(regs[0]) < 0x80000004u) return "unknown";
-    for (int i = 0; i < 3; ++i) {
-        __cpuid(regs, static_cast<int>(0x80000002u) + i);
-        std::memcpy(brand + i * 16, regs, 16);
-    }
-    std::string s(brand);
-#elif defined(__x86_64__) || defined(_M_X64)
+#if defined(__x86_64__)
     unsigned int regs[4] = {0, 0, 0, 0};
     char brand[49] = {0};
     asm volatile("cpuid"
@@ -160,7 +143,7 @@ double measure_once_ns(Fn&& fn) {
 }
 
 void bench_black_scholes_chain(double ns_per_cycle) {
-    std::printf("=== [1] Black-Scholes OptionChainSoA & AVX2 IV Solver ===\n");
+    std::printf("=== [1] Black-Scholes OptionChainSoA & Strip-Mined IV Solver ===\n");
     std::printf("%-24s %7s %9s %9s %10s %10s %10s %10s\n",
                 "Kernel", "N", "ns/opt", "M opt/s", "p50 (us)", "p95 (us)", "p99 (us)", "p99.9(us)");
 
@@ -181,27 +164,27 @@ void bench_black_scholes_chain(double ns_per_cycle) {
             const double tau = 0.10 + 2.00 * rng.next_uniform_open01();
             chain.set(i, S, K, r, q, sigma, tau);
         }
-        price_chain_avx2<OptionType::Call>(chain, prices);
+        price_chain(OptionType::Call, chain, prices);
 
         const int warmup = (N <= 1024) ? 500 : 100;
         const int samples = (N <= 1024) ? 2000 : 500;
 
         for (int w = 0; w < 20; ++w) {
-            price_chain_avx2<OptionType::Call>(chain, prices);
-            price_and_greeks_chain_avx2<OptionType::Call>(chain, greeks);
-            implied_vol_chain_avx2<OptionType::Call>(chain, prices.data(), ivs.data());
+            price_chain(OptionType::Call, chain, prices);
+            price_and_greeks_chain(OptionType::Call, chain, greeks);
+            implied_vol_chain(OptionType::Call, chain, prices.data(), ivs.data());
         }
 
         const auto st_price = measure_tsc(N, warmup, samples, ns_per_cycle, [&]() {
-            price_chain_avx2<OptionType::Call>(chain, prices);
+            price_chain(OptionType::Call, chain, prices);
             do_not_optimize(prices[N - 1]);
         });
         const auto st_greeks = measure_tsc(N, warmup, samples, ns_per_cycle, [&]() {
-            price_and_greeks_chain_avx2<OptionType::Call>(chain, greeks);
+            price_and_greeks_chain(OptionType::Call, chain, greeks);
             do_not_optimize(greeks.price[N - 1] + greeks.theta[N - 1]);
         });
         const auto st_iv = measure_tsc(N, warmup / 2, samples / 2, ns_per_cycle, [&]() {
-            implied_vol_chain_avx2<OptionType::Call>(chain, prices.data(), ivs.data());
+            implied_vol_chain(OptionType::Call, chain, prices.data(), ivs.data());
             do_not_optimize(ivs[N - 1]);
         });
 
@@ -210,25 +193,20 @@ void bench_black_scholes_chain(double ns_per_cycle) {
                         name, N, st.ns_per_item, st.m_items_per_sec,
                         st.p50_ns * 1e-3, st.p95_ns * 1e-3, st.p99_ns * 1e-3, st.p999_ns * 1e-3);
         };
-        print_row("BS price (AVX2 SoA)", st_price);
-        print_row("BS price+5G (AVX2 SoA)", st_greeks);
-        print_row("BS IV Halley (AVX2 SoA)", st_iv);
+        print_row("BS price (SoA)", st_price);
+        print_row("BS price+5G (SoA)", st_greeks);
+        print_row("BS IV Halley (SoA)", st_iv);
         std::printf("\n");
     }
 }
 
-void bench_european_gbm(ThreadPool& pool, std::size_t phys_cores) {
+void bench_european_gbm(ThreadPool& pool, MCWorkspace& ws, std::size_t phys_cores) {
     std::printf("=== [2] European GBM Monte Carlo (1T vs %zuT Pinned) ===\n", phys_cores);
     std::printf("Params: Call S0=100 K=100 r=0.05 q=0.0 sigma=0.20 T=1.0\n");
-    std::printf("Protocol: round-robin warm-up (2 rounds) + 9 measured rounds\n\n");
+    std::printf("Protocol: round-robin warm-up (2 rounds) + measured rounds\n\n");
 
     const auto mp = *MarketParams::create(100.0, 0.05, 0.20, 1.0, 0.0);
-    const auto payoff = *EuropeanPayoff<OptionType::Call>::create(100.0);
-
-    MonteCarloEngine<GBMProcess, EuropeanPayoff<OptionType::Call>, StandardSampling>
-        eng_std(GBMProcess(mp, 252), payoff, &pool);
-    MonteCarloEngine<GBMProcess, EuropeanPayoff<OptionType::Call>, AntitheticSampling>
-        eng_anti(GBMProcess(mp, 252), payoff, &pool);
+    const auto euro = *EuropeanSpec::create(OptionType::Call, 100.0);
 
     std::printf("%-30s %9s %4s %9s %9s %9s %9s %10s\n",
                 "Workload", "Paths", "Thr", "p50 (ms)", "p95 (ms)", "p99 (ms)", "ns/path", "M paths/s");
@@ -248,15 +226,15 @@ void bench_european_gbm(ThreadPool& pool, std::size_t phys_cores) {
                     .steps = steps,
                     .seed = 42,
                     .threads = thrs[ti],
+                    .sampling = anti ? SamplingMode::Antithetic : SamplingMode::Standard,
                     .force_multi_step = force_ms,
                 };
                 const double ns = measure_once_ns([&]() {
                     if (greeks) {
-                        const auto res = anti ? eng_anti.price_with_greeks(cfg)
-                                              : eng_std.price_with_greeks(cfg);
+                        const auto res = price_gbm_greeks(mp, euro, cfg, {}, &pool, &ws);
                         do_not_optimize(res->price.value + res->gamma.value + res->theta.value);
                     } else {
-                        const auto res = anti ? eng_anti.price(cfg) : eng_std.price(cfg);
+                        const auto res = price_gbm(mp, euro, cfg, &pool, &ws);
                         do_not_optimize(res->price);
                     }
                 });
@@ -295,7 +273,7 @@ void bench_european_gbm(ThreadPool& pool, std::size_t phys_cores) {
     std::printf("\n");
 }
 
-void bench_thread_scaling(ThreadPool& pool, std::size_t phys_cores) {
+void bench_thread_scaling(ThreadPool& pool, MCWorkspace& ws, std::size_t phys_cores) {
     std::printf("=== [3] Multi-Core Scaling Sweep & Bitwise Reproducibility (N = 1,000,000 x 252 steps) ===\n");
 
     std::vector<std::size_t> thread_counts = {1, 2, 4};
@@ -308,7 +286,7 @@ void bench_thread_scaling(ThreadPool& pool, std::size_t phys_cores) {
     constexpr int kWarmup = 1;
     constexpr int kRounds = 5;
 
-    auto run_sweep = [&](const char* title, auto& eng, bool force_ms) {
+    auto run_sweep = [&](const char* title, auto&& price_fn, bool force_ms) {
         std::printf("\n-- %s --\n", title);
         std::vector<std::vector<double>> times(thread_counts.size());
         std::vector<PricingResult> results(thread_counts.size());
@@ -321,11 +299,12 @@ void bench_thread_scaling(ThreadPool& pool, std::size_t phys_cores) {
                     .steps = steps,
                     .seed = 42,
                     .threads = thread_counts[ti],
+                    .sampling = SamplingMode::Standard,
                     .force_multi_step = force_ms,
                 };
                 PricingResult res{};
                 const double ns = measure_once_ns([&]() {
-                    res = *eng.price(cfg);
+                    res = price_fn(cfg);
                     do_not_optimize(res.price);
                 });
                 results[ti] = res;
@@ -355,19 +334,16 @@ void bench_thread_scaling(ThreadPool& pool, std::size_t phys_cores) {
 
     const auto mp = *MarketParams::create(100.0, 0.05, 0.20, 1.0, 0.0);
     const auto hp = *HestonParams::create(100.0, 0.0319, 0.010201, 6.21, 0.019, 0.61, -0.7, 1.0, 0.0);
-    const auto payoff = *EuropeanPayoff<OptionType::Call>::create(100.0);
+    const auto euro = *EuropeanSpec::create(OptionType::Call, 100.0);
 
-    MonteCarloEngine<GBMProcess, EuropeanPayoff<OptionType::Call>, StandardSampling>
-        eng_gbm(GBMProcess(mp, steps), payoff, &pool);
-    MonteCarloEngine<HestonProcess, EuropeanPayoff<OptionType::Call>, StandardSampling>
-        eng_heston(HestonProcess(hp, steps), payoff, &pool);
-
-    run_sweep("GBM 252-step Plain (N=1,000,000)", eng_gbm, true);
-    run_sweep("Heston Full Truncation Euler 252-step Plain (N=1,000,000)", eng_heston, false);
+    run_sweep("GBM 252-step Plain (N=1,000,000)",
+              [&](const SimConfig& cfg) { return *price_gbm(mp, euro, cfg, &pool, &ws); }, true);
+    run_sweep("Heston Full Truncation Euler 252-step Plain (N=1,000,000)",
+              [&](const SimConfig& cfg) { return *price_heston(hp, euro, cfg, &pool, &ws); }, false);
     std::printf("\n");
 }
 
-void bench_antithetic_sweep(ThreadPool& pool, std::size_t phys_cores) {
+void bench_antithetic_sweep(ThreadPool& pool, MCWorkspace& ws, std::size_t phys_cores) {
     std::printf("=== [4] Equal-Work Antithetic Strike Sweep (250,000 pairs = 500,000 paths, %zuT) ===\n",
                 phys_cores);
 
@@ -383,29 +359,28 @@ void bench_antithetic_sweep(ThreadPool& pool, std::size_t phys_cores) {
                     "Strike", "SE plain", "SE anti", "var_ratio", "imp. rho", "time_ratio", "Efficiency");
 
         for (double K : {60.0, 80.0, 100.0, 120.0, 140.0}) {
-            const auto pay = *EuropeanPayoff<OptionType::Call>::create(K);
-            MonteCarloEngine<GBMProcess, EuropeanPayoff<OptionType::Call>, StandardSampling>
-                eng_p(GBMProcess(mp, 252), pay, &pool);
-            MonteCarloEngine<GBMProcess, EuropeanPayoff<OptionType::Call>, AntitheticSampling>
-                eng_a(GBMProcess(mp, 252), pay, &pool);
+            const auto pay = *EuropeanSpec::create(OptionType::Call, K);
 
-            SimConfig cfg{
+            SimConfig cfg_p{
                 .paths = kPaths,
                 .steps = force_ms ? std::size_t{252} : std::size_t{1},
                 .seed = 42,
                 .threads = phys_cores,
+                .sampling = SamplingMode::Standard,
                 .force_multi_step = force_ms,
             };
+            SimConfig cfg_a = cfg_p;
+            cfg_a.sampling = SamplingMode::Antithetic;
 
             std::vector<double> tp, ta;
             PricingResult rp{}, ra{};
             for (int r = 0; r < kWarmup + kRounds; ++r) {
                 const double ns_p = measure_once_ns([&]() {
-                    rp = *eng_p.price(cfg);
+                    rp = *price_gbm(mp, pay, cfg_p, &pool, &ws);
                     do_not_optimize(rp.price);
                 });
                 const double ns_a = measure_once_ns([&]() {
-                    ra = *eng_a.price(cfg);
+                    ra = *price_gbm(mp, pay, cfg_a, &pool, &ws);
                     do_not_optimize(ra.price);
                 });
                 if (r >= kWarmup) {
@@ -430,7 +405,7 @@ void bench_antithetic_sweep(ThreadPool& pool, std::size_t phys_cores) {
     std::printf("\n");
 }
 
-void bench_exotics(ThreadPool& pool, std::size_t phys_cores) {
+void bench_exotics(ThreadPool& pool, MCWorkspace& ws, std::size_t phys_cores) {
     std::printf("=== [5] Path-Dependent Exotics under GBM (100,000 paths x 252 steps) ===\n");
     std::printf("%-26s %4s %10s %9s %9s %9s %9s %10s %8s\n",
                 "Exotic", "Thr", "Price", "SE", "p50 (ms)", "p99 (ms)", "ns/path", "M paths/s", "Speedup");
@@ -441,15 +416,21 @@ void bench_exotics(ThreadPool& pool, std::size_t phys_cores) {
     constexpr int kWarmup = 2;
     constexpr int kRounds = 7;
 
-    auto bench_one = [&](const char* name, auto& eng) {
+    auto bench_one = [&](const char* name, const PayoffSpec& spec) {
         const std::size_t thrs[2] = {1, phys_cores};
         std::vector<double> samples[2];
         PricingResult res[2]{};
         for (int r = 0; r < kWarmup + kRounds; ++r) {
             for (int ti = 0; ti < 2; ++ti) {
-                SimConfig cfg{.paths = N, .steps = steps, .seed = 42, .threads = thrs[ti]};
+                SimConfig cfg{
+                    .paths = N,
+                    .steps = steps,
+                    .seed = 42,
+                    .threads = thrs[ti],
+                    .sampling = SamplingMode::Standard,
+                };
                 const double ns = measure_once_ns([&]() {
-                    res[ti] = *eng.price(cfg);
+                    res[ti] = *price_gbm(mp, spec, cfg, &pool, &ws);
                     do_not_optimize(res[ti].price);
                 });
                 if (r >= kWarmup) {
@@ -468,50 +449,41 @@ void bench_exotics(ThreadPool& pool, std::size_t phys_cores) {
                     st1.p50_ns / stm.p50_ns);
     };
 
-    MonteCarloEngine<GBMProcess, GeometricAsianPayoff<OptionType::Call>, StandardSampling>
-        eng_ga(GBMProcess(mp, steps), *GeometricAsianPayoff<OptionType::Call>::create(100.0), &pool);
-    MonteCarloEngine<GBMProcess, ArithmeticAsianPayoff<OptionType::Call>, StandardSampling>
-        eng_aa(GBMProcess(mp, steps), *ArithmeticAsianPayoff<OptionType::Call>::create(100.0), &pool);
-    MonteCarloEngine<GBMProcess, BarrierPayoff<OptionType::Call, BarrierType::UpOut>, StandardSampling>
-        eng_bar(GBMProcess(mp, steps), *BarrierPayoff<OptionType::Call, BarrierType::UpOut>::create(100.0, 130.0, 100.0), &pool);
-    MonteCarloEngine<GBMProcess, LookbackPayoff<OptionType::Call, LookbackStyle::FixedStrike>, StandardSampling>
-        eng_lbfix(GBMProcess(mp, steps), *LookbackPayoff<OptionType::Call, LookbackStyle::FixedStrike>::create(100.0), &pool);
-    MonteCarloEngine<GBMProcess, LookbackPayoff<OptionType::Call, LookbackStyle::FloatingStrike>, StandardSampling>
-        eng_lbflt(GBMProcess(mp, steps), *LookbackPayoff<OptionType::Call, LookbackStyle::FloatingStrike>::create(), &pool);
-
-    bench_one("Geometric Asian Call", eng_ga);
-    bench_one("Arithmetic Asian Call", eng_aa);
-    bench_one("Barrier UpOut Call (B=130)", eng_bar);
-    bench_one("Lookback Fixed Call", eng_lbfix);
-    bench_one("Lookback Floating Call", eng_lbflt);
+    bench_one("Geometric Asian Call", *GeometricAsianSpec::create(OptionType::Call, 100.0));
+    bench_one("Arithmetic Asian Call", *ArithmeticAsianSpec::create(OptionType::Call, 100.0));
+    bench_one("Barrier UpOut Call (B=130)",
+              *BarrierSpec::create(OptionType::Call, BarrierType::UpOut, 100.0, 130.0, 100.0));
+    bench_one("Lookback Fixed Call", *LookbackSpec::create_fixed(OptionType::Call, 100.0));
+    bench_one("Lookback Floating Call", *LookbackSpec::create_floating(OptionType::Call));
     std::printf("\n");
 }
 
-void bench_heston(ThreadPool& pool, std::size_t phys_cores) {
+void bench_heston(ThreadPool& pool, MCWorkspace& ws, std::size_t phys_cores) {
     std::printf("=== [6] Heston Stochastic Volatility (Full Truncation Euler, 252 steps) ===\n");
     std::printf("Params: Broadie-Kaya Case I (S0=K=100 r=0.0319 v0=0.010201 kappa=6.21 theta=0.019 xi=0.61 rho=-0.7 T=1)\n");
     std::printf("%-26s %9s %4s %10s %9s %9s %9s %9s %10s %8s\n",
                 "Mode", "Paths", "Thr", "Price", "SE", "p50 (ms)", "p99 (ms)", "ns/path", "M paths/s", "Speedup");
 
     const auto hp = *HestonParams::create(100.0, 0.0319, 0.010201, 6.21, 0.019, 0.61, -0.7, 1.0, 0.0);
-    const auto pay = *EuropeanPayoff<OptionType::Call>::create(100.0);
+    const auto pay = *EuropeanSpec::create(OptionType::Call, 100.0);
     constexpr std::size_t steps = 252;
 
-    MonteCarloEngine<HestonProcess, EuropeanPayoff<OptionType::Call>, StandardSampling>
-        eng_std(HestonProcess(hp, steps), pay, &pool);
-    MonteCarloEngine<HestonProcess, EuropeanPayoff<OptionType::Call>, AntitheticSampling>
-        eng_anti(HestonProcess(hp, steps), pay, &pool);
-
-    auto run_heston = [&](const char* name, auto& eng, std::size_t N, int rounds) {
+    auto run_heston = [&](const char* name, SamplingMode mode, std::size_t N, int rounds) {
         const std::size_t thrs[2] = {1, phys_cores};
         std::vector<double> samples[2];
         PricingResult res[2]{};
         constexpr int kWarmup = 1;
         for (int r = 0; r < kWarmup + rounds; ++r) {
             for (int ti = 0; ti < 2; ++ti) {
-                SimConfig cfg{.paths = N, .steps = steps, .seed = 42, .threads = thrs[ti]};
+                SimConfig cfg{
+                    .paths = N,
+                    .steps = steps,
+                    .seed = 42,
+                    .threads = thrs[ti],
+                    .sampling = mode,
+                };
                 const double ns = measure_once_ns([&]() {
-                    res[ti] = *eng.price(cfg);
+                    res[ti] = *price_heston(hp, pay, cfg, &pool, &ws);
                     do_not_optimize(res[ti].price);
                 });
                 if (r >= kWarmup) {
@@ -530,24 +502,21 @@ void bench_heston(ThreadPool& pool, std::size_t phys_cores) {
                     st1.p50_ns / stm.p50_ns);
     };
 
-    run_heston("Heston Plain", eng_std, 100'000, 7);
-    run_heston("Heston Antithetic", eng_anti, 100'000, 7);
-    run_heston("Heston Plain", eng_std, 1'000'000, 5);
-    run_heston("Heston Antithetic", eng_anti, 1'000'000, 5);
+    run_heston("Heston Plain", SamplingMode::Standard, 100'000, 7);
+    run_heston("Heston Antithetic", SamplingMode::Antithetic, 100'000, 7);
+    run_heston("Heston Plain", SamplingMode::Standard, 1'000'000, 5);
+    run_heston("Heston Antithetic", SamplingMode::Antithetic, 1'000'000, 5);
     std::printf("\n");
 }
 
-void bench_convergence(ThreadPool& pool, std::size_t phys_cores) {
+void bench_convergence(ThreadPool& pool, MCWorkspace& ws, std::size_t phys_cores) {
     std::printf("=== [7] Convergence & Empirical N^-0.5 SE Scaling (24 independent replications) ===\n");
     const auto mp = *MarketParams::create(100.0, 0.05, 0.20, 1.0, 0.0);
-    const auto pay = *EuropeanPayoff<OptionType::Call>::create(100.0);
-    const double bs_ref = black_scholes_price<OptionType::Call>(100.0, 100.0, 0.05, 0.0, 0.20, 1.0);
+    const auto pay = *EuropeanSpec::create(OptionType::Call, 100.0);
+    const double bs_ref = black_scholes_price(OptionType::Call, 100.0, 100.0, 0.05, 0.0, 0.20, 1.0);
     std::printf("Black-Scholes closed form: %.10f\n", bs_ref);
     std::printf("%10s %14s %14s %14s %14s\n",
                 "N", "Mean MC price", "Bias vs BS", "Observed SE", "Engine SE");
-
-    MonteCarloEngine<GBMProcess, EuropeanPayoff<OptionType::Call>, StandardSampling>
-        eng(GBMProcess(mp, 1), pay, &pool);
 
     constexpr int kReps = 24;
     const std::size_t ns[] = {1'000, 10'000, 100'000, 1'000'000};
@@ -563,8 +532,9 @@ void bench_convergence(ThreadPool& pool, std::size_t phys_cores) {
                 .steps = 1,
                 .seed = 1000ULL + static_cast<std::uint64_t>(rep) * 7919ULL + static_cast<std::uint64_t>(N),
                 .threads = phys_cores,
+                .sampling = SamplingMode::Standard,
             };
-            const auto res = *eng.price(cfg);
+            const auto res = *price_gbm(mp, pay, cfg, &pool, &ws);
             prices.push_back(res.price);
             if (rep == 0) single_se = res.std_error;
         }
@@ -616,7 +586,7 @@ static void BM_BS_PriceChain(benchmark::State& state) {
                   0.05, 0.01, 0.20, 1.0);
     }
     for (auto _ : state) {
-        price_chain_avx2<OptionType::Call>(chain, prices.data());
+        price_chain(OptionType::Call, chain, prices);
         benchmark::DoNotOptimize(prices[N - 1]);
     }
     state.SetItemsProcessed(state.iterations() * static_cast<std::int64_t>(N));
@@ -632,7 +602,7 @@ static void BM_BS_GreeksChain(benchmark::State& state) {
                   0.05, 0.01, 0.20, 1.0);
     }
     for (auto _ : state) {
-        price_and_greeks_chain_avx2<OptionType::Call>(chain, greeks);
+        price_and_greeks_chain(OptionType::Call, chain, greeks);
         benchmark::DoNotOptimize(greeks.price[N - 1]);
     }
     state.SetItemsProcessed(state.iterations() * static_cast<std::int64_t>(N));
@@ -648,9 +618,9 @@ static void BM_BS_IVChain(benchmark::State& state) {
         chain.set(i, 100.0, 70.0 + 60.0 * static_cast<double>(i) / static_cast<double>(N),
                   0.05, 0.01, 0.20, 1.0);
     }
-    price_chain_avx2<OptionType::Call>(chain, prices.data());
+    price_chain(OptionType::Call, chain, prices);
     for (auto _ : state) {
-        implied_vol_chain_avx2<OptionType::Call>(chain, prices.data(), ivs.data());
+        implied_vol_chain(OptionType::Call, chain, prices.data(), ivs.data());
         benchmark::DoNotOptimize(ivs[N - 1]);
     }
     state.SetItemsProcessed(state.iterations() * static_cast<std::int64_t>(N));
@@ -661,12 +631,13 @@ static void BM_MC_GBM_Euro1Step(benchmark::State& state) {
     const auto N = static_cast<std::size_t>(state.range(0));
     const auto thr = static_cast<std::size_t>(state.range(1));
     ThreadPool pool(thr, true);
+    MCWorkspace ws;
+    ws.reserve_for_paths(N);
     const auto mp = *MarketParams::create(100.0, 0.05, 0.20, 1.0, 0.0);
-    MonteCarloEngine<GBMProcess, EuropeanPayoff<OptionType::Call>, StandardSampling>
-        eng(GBMProcess(mp, 1), EuropeanPayoff<OptionType::Call>(100.0), &pool);
+    const auto euro = *EuropeanSpec::create(OptionType::Call, 100.0);
     SimConfig cfg{.paths = N, .steps = 1, .seed = 42, .threads = thr};
     for (auto _ : state) {
-        auto r = eng.price(cfg);
+        auto r = price_gbm(mp, euro, cfg, &pool, &ws);
         benchmark::DoNotOptimize(r->price);
     }
     state.SetItemsProcessed(state.iterations() * static_cast<std::int64_t>(N));
@@ -677,12 +648,13 @@ static void BM_MC_Heston252(benchmark::State& state) {
     const auto N = static_cast<std::size_t>(state.range(0));
     const auto thr = static_cast<std::size_t>(state.range(1));
     ThreadPool pool(thr, true);
+    MCWorkspace ws;
+    ws.reserve_for_paths(N);
     const auto hp = *HestonParams::create(100.0, 0.0319, 0.010201, 6.21, 0.019, 0.61, -0.7, 1.0, 0.0);
-    MonteCarloEngine<HestonProcess, EuropeanPayoff<OptionType::Call>, StandardSampling>
-        eng(HestonProcess(hp, 252), EuropeanPayoff<OptionType::Call>(100.0), &pool);
+    const auto euro = *EuropeanSpec::create(OptionType::Call, 100.0);
     SimConfig cfg{.paths = N, .steps = 252, .seed = 42, .threads = thr};
     for (auto _ : state) {
-        auto r = eng.price(cfg);
+        auto r = price_heston(hp, euro, cfg, &pool, &ws);
         benchmark::DoNotOptimize(r->price);
     }
     state.SetItemsProcessed(state.iterations() * static_cast<std::int64_t>(N));
@@ -690,10 +662,6 @@ static void BM_MC_Heston252(benchmark::State& state) {
 BENCHMARK(BM_MC_Heston252)->Args({100000, 1})->Args({100000, 6});
 
 int main(int argc, char** argv) {
-    if (!pricer_has_avx2_fma()) {
-        std::fprintf(stderr, "error: CPU does not support AVX2 + FMA\n");
-        return 1;
-    }
     benchmark::Initialize(&argc, argv);
     if (benchmark::ReportUnrecognizedArguments(argc, argv)) return 1;
     benchmark::RunSpecifiedBenchmarks();
@@ -704,11 +672,6 @@ int main(int argc, char** argv) {
 #else
 
 int main(int argc, char** argv) {
-    if (!pricer_has_avx2_fma()) {
-        std::fprintf(stderr, "error: CPU does not support AVX2 + FMA\n");
-        return 1;
-    }
-
     std::string_view section = "all";
     for (int i = 1; i < argc; ++i) {
         const std::string_view a(argv[i]);
@@ -724,21 +687,23 @@ int main(int argc, char** argv) {
     const std::size_t phys_cores = physical_core_count();
     const unsigned logical = std::thread::hardware_concurrency();
 
-    std::printf("=== C++23 / AVX2 `pricer` Benchmark Harness ===\n");
+    std::printf("=== C++23 Strip-Mined Auto-Vectorized `libpricer` Benchmark Harness ===\n");
     std::printf("CPU:            %s\n", cpu_brand().c_str());
     std::printf("Physical cores: %zu (logical: %u)\n", phys_cores, logical);
     std::printf("TSC calibrated: %.4f GHz (%.5f ns/cycle)\n\n",
                 1.0 / ns_per_cycle, ns_per_cycle);
 
     ThreadPool pool(phys_cores, true);
+    MCWorkspace ws;
+    ws.reserve_for_paths(10'000'000, SamplingMode::Standard);
 
-    if (section == "all" || section == "bs")      bench_black_scholes_chain(ns_per_cycle);
-    if (section == "all" || section == "euro")    bench_european_gbm(pool, phys_cores);
-    if (section == "all" || section == "scaling") bench_thread_scaling(pool, phys_cores);
-    if (section == "all" || section == "anti")    bench_antithetic_sweep(pool, phys_cores);
-    if (section == "all" || section == "exotic")  bench_exotics(pool, phys_cores);
-    if (section == "all" || section == "heston")  bench_heston(pool, phys_cores);
-    if (section == "all" || section == "converge") bench_convergence(pool, phys_cores);
+    if (section == "all" || section == "bs")       bench_black_scholes_chain(ns_per_cycle);
+    if (section == "all" || section == "euro")     bench_european_gbm(pool, ws, phys_cores);
+    if (section == "all" || section == "scaling")  bench_thread_scaling(pool, ws, phys_cores);
+    if (section == "all" || section == "anti")     bench_antithetic_sweep(pool, ws, phys_cores);
+    if (section == "all" || section == "exotic")   bench_exotics(pool, ws, phys_cores);
+    if (section == "all" || section == "heston")   bench_heston(pool, ws, phys_cores);
+    if (section == "all" || section == "converge") bench_convergence(pool, ws, phys_cores);
 
     return 0;
 }

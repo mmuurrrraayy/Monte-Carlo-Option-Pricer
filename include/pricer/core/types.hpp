@@ -1,13 +1,21 @@
 #ifndef PRICER_CORE_TYPES_HPP
 #define PRICER_CORE_TYPES_HPP
 
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <string_view>
+#include <variant>
+
+#if defined(__clang__)
+    #define PRICER_RESTRICT __restrict__
+#else
+    #define PRICER_RESTRICT
+#endif
 
 namespace pricer {
+
+inline constexpr std::size_t kStrip = 64;
 
 enum class OptionType : std::uint8_t {
     Call,
@@ -24,6 +32,11 @@ enum class BarrierType : std::uint8_t {
 enum class LookbackStyle : std::uint8_t {
     FixedStrike,
     FloatingStrike,
+};
+
+enum class SamplingMode : std::uint8_t {
+    Standard,
+    Antithetic,
 };
 
 enum class ValidationError : std::uint8_t {
@@ -43,25 +56,7 @@ enum class ValidationError : std::uint8_t {
     InvalidBump,
 };
 
-[[nodiscard]] constexpr std::string_view to_string(ValidationError err) noexcept {
-    switch (err) {
-        case ValidationError::NonPositiveSpot:         return "spot price must be finite and > 0";
-        case ValidationError::NonPositiveStrike:       return "strike price must be finite and > 0";
-        case ValidationError::InvalidRate:             return "interest rate must be finite";
-        case ValidationError::InvalidDividendYield:    return "dividend yield must be finite";
-        case ValidationError::NegativeVolatility:      return "volatility must be finite and >= 0";
-        case ValidationError::NonPositiveMaturity:     return "maturity must be finite and > 0";
-        case ValidationError::InvalidSteps:            return "time steps must be >= 1";
-        case ValidationError::InvalidPaths:            return "path count must be >= 2 (>= 4 for antithetic)";
-        case ValidationError::InvalidCorrelation:      return "correlation must be finite and in [-1, 1]";
-        case ValidationError::NonPositiveKappaOrTheta: return "kappa and theta must be finite and > 0";
-        case ValidationError::NonPositiveVolOfVol:     return "vol-of-vol (xi) must be finite and > 0";
-        case ValidationError::InvalidBarrier:          return "barrier level is invalid for spot/type";
-        case ValidationError::InvalidInitialVariance:  return "initial variance (v0) must be finite and >= 0";
-        case ValidationError::InvalidBump:             return "bump size must be finite and > 0";
-    }
-    return "unknown validation error";
-}
+[[nodiscard]] std::string_view to_string(ValidationError err) noexcept;
 
 struct MarketParams {
     double s0 = 0.0;
@@ -71,24 +66,7 @@ struct MarketParams {
     double q = 0.0;
 
     [[nodiscard]] static std::expected<MarketParams, ValidationError>
-    create(double s0, double r, double sigma, double T, double q = 0.0) noexcept {
-        if (!std::isfinite(s0) || s0 <= 0.0) {
-            return std::unexpected(ValidationError::NonPositiveSpot);
-        }
-        if (!std::isfinite(r)) {
-            return std::unexpected(ValidationError::InvalidRate);
-        }
-        if (!std::isfinite(sigma) || sigma < 0.0) {
-            return std::unexpected(ValidationError::NegativeVolatility);
-        }
-        if (!std::isfinite(T) || T <= 0.0) {
-            return std::unexpected(ValidationError::NonPositiveMaturity);
-        }
-        if (!std::isfinite(q)) {
-            return std::unexpected(ValidationError::InvalidDividendYield);
-        }
-        return MarketParams{s0, r, sigma, T, q};
-    }
+    create(double s0, double r, double sigma, double T, double q = 0.0) noexcept;
 };
 
 struct HestonParams {
@@ -104,34 +82,75 @@ struct HestonParams {
 
     [[nodiscard]] static std::expected<HestonParams, ValidationError>
     create(double s0, double r, double v0, double kappa, double theta,
-           double xi, double rho, double T, double q = 0.0) noexcept {
-        if (!std::isfinite(s0) || s0 <= 0.0) {
-            return std::unexpected(ValidationError::NonPositiveSpot);
-        }
-        if (!std::isfinite(r)) {
-            return std::unexpected(ValidationError::InvalidRate);
-        }
-        if (!std::isfinite(v0) || v0 < 0.0) {
-            return std::unexpected(ValidationError::InvalidInitialVariance);
-        }
-        if (!std::isfinite(kappa) || kappa <= 0.0 || !std::isfinite(theta) || theta <= 0.0) {
-            return std::unexpected(ValidationError::NonPositiveKappaOrTheta);
-        }
-        if (!std::isfinite(xi) || xi <= 0.0) {
-            return std::unexpected(ValidationError::NonPositiveVolOfVol);
-        }
-        if (!std::isfinite(rho) || rho < -1.0 || rho > 1.0) {
-            return std::unexpected(ValidationError::InvalidCorrelation);
-        }
-        if (!std::isfinite(T) || T <= 0.0) {
-            return std::unexpected(ValidationError::NonPositiveMaturity);
-        }
-        if (!std::isfinite(q)) {
-            return std::unexpected(ValidationError::InvalidDividendYield);
-        }
-        return HestonParams{s0, r, v0, kappa, theta, xi, rho, T, q};
-    }
+           double xi, double rho, double T, double q = 0.0) noexcept;
 };
+
+struct EuropeanSpec {
+    OptionType type = OptionType::Call;
+    double strike = 0.0;
+
+    [[nodiscard]] static std::expected<EuropeanSpec, ValidationError>
+    create(OptionType type, double strike) noexcept;
+};
+
+struct GeometricAsianSpec {
+    OptionType type = OptionType::Call;
+    double strike = 0.0;
+
+    [[nodiscard]] static std::expected<GeometricAsianSpec, ValidationError>
+    create(OptionType type, double strike) noexcept;
+};
+
+struct ArithmeticAsianSpec {
+    OptionType type = OptionType::Call;
+    double strike = 0.0;
+
+    [[nodiscard]] static std::expected<ArithmeticAsianSpec, ValidationError>
+    create(OptionType type, double strike) noexcept;
+};
+
+struct BarrierSpec {
+    OptionType type = OptionType::Call;
+    BarrierType barrier_type = BarrierType::UpOut;
+    double strike = 0.0;
+    double barrier = 0.0;
+
+    [[nodiscard]] static std::expected<BarrierSpec, ValidationError>
+    create(OptionType type, BarrierType barrier_type,
+           double strike, double barrier, double s0) noexcept;
+
+    [[nodiscard]] bool is_valid_for_spot(double s0) const noexcept;
+};
+
+struct LookbackSpec {
+    OptionType type = OptionType::Call;
+    LookbackStyle style = LookbackStyle::FixedStrike;
+    double strike = 0.0;
+
+    [[nodiscard]] static std::expected<LookbackSpec, ValidationError>
+    create_fixed(OptionType type, double strike) noexcept;
+
+    [[nodiscard]] static std::expected<LookbackSpec, ValidationError>
+    create_floating(OptionType type) noexcept;
+
+    [[nodiscard]] static std::expected<LookbackSpec, ValidationError>
+    create(OptionType type, LookbackStyle style, double strike = 0.0) noexcept;
+};
+
+using PayoffSpec = std::variant<
+    EuropeanSpec,
+    GeometricAsianSpec,
+    ArithmeticAsianSpec,
+    BarrierSpec,
+    LookbackSpec>;
+
+using SmoothPayoffSpec = std::variant<
+    EuropeanSpec,
+    GeometricAsianSpec,
+    ArithmeticAsianSpec,
+    LookbackSpec>;
+
+[[nodiscard]] PayoffSpec to_payoff_spec(const SmoothPayoffSpec& spec) noexcept;
 
 struct PricingResult {
     double price = 0.0;

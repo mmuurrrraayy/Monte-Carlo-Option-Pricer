@@ -1,0 +1,92 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 25,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "release",
+      "displayName": "Clang Release (Ninja, -march=native, IPO)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-release",
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "clang++",
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    },
+    {
+      "name": "pgo-generate",
+      "displayName": "Clang PGO Stage 1 — Generate Profile Data",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-pgo-gen",
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "clang++",
+        "CMAKE_BUILD_TYPE": "Release",
+        "PRICER_PGO_MODE": "GENERATE",
+        "PRICER_PGO_DIR": "${sourceDir}/build-pgo-data"
+      }
+    },
+    {
+      "name": "pgo-use",
+      "displayName": "Clang PGO Stage 3 — Use Profile Data",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-pgo-use",
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "clang++",
+        "CMAKE_BUILD_TYPE": "Release",
+        "PRICER_PGO_MODE": "USE",
+        "PRICER_PGO_DIR": "${sourceDir}/build-pgo-data"
+      }
+    },
+    {
+      "name": "vec-report",
+      "displayName": "Clang Release with Auto-Vectorization Reports",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-vec",
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "clang++",
+        "CMAKE_BUILD_TYPE": "Release",
+        "PRICER_VEC_REPORT": "ON"
+      }
+    },
+    {
+      "name": "debug-asan",
+      "displayName": "Clang Debug + ASan/UBSan (Fast Tests)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-asan",
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "clang++",
+        "CMAKE_BUILD_TYPE": "Debug",
+        "PRICER_ENABLE_SANITIZERS": "ON",
+        "PRICER_FAST_TESTS": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "release",      "configurePreset": "release" },
+    { "name": "pgo-generate", "configurePreset": "pgo-generate" },
+    { "name": "pgo-merge",    "configurePreset": "pgo-generate", "targets": ["pgo_merge"] },
+    { "name": "pgo-use",      "configurePreset": "pgo-use" },
+    { "name": "vec-report",   "configurePreset": "vec-report" },
+    { "name": "debug-asan",   "configurePreset": "debug-asan" }
+  ],
+  "testPresets": [
+    {
+      "name": "release",
+      "configurePreset": "release",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "pgo-use",
+      "configurePreset": "pgo-use",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "debug-asan",
+      "configurePreset": "debug-asan",
+      "output": { "outputOnFailure": true }
+    }
+  ]
+}

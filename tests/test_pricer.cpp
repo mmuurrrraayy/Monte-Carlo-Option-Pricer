@@ -1,22 +1,6 @@
 #include "check.h"
-#include "cpuid_guard.hpp"
 
-#include "pricer/core/concepts.hpp"
-#include "pricer/core/dual.hpp"
-#include "pricer/core/stats.hpp"
-#include "pricer/core/types.hpp"
-#include "pricer/engines/black_scholes.hpp"
-#include "pricer/engines/monte_carlo.hpp"
-#include "pricer/engines/thread_pool.hpp"
-#include "pricer/models/gbm.hpp"
-#include "pricer/models/heston.hpp"
-#include "pricer/payoffs/asian.hpp"
-#include "pricer/payoffs/barrier.hpp"
-#include "pricer/payoffs/european.hpp"
-#include "pricer/payoffs/lookback.hpp"
-#include "pricer/simd/avx2_math.hpp"
-#include "pricer/simd/vec4d.hpp"
-#include "pricer/simd/xoshiro_avx2.hpp"
+#include "pricer/pricer.hpp"
 
 #include <algorithm>
 #include <array>
@@ -29,12 +13,25 @@
 #include <cstring>
 #include <limits>
 #include <numbers>
+#include <type_traits>
 #include <vector>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#elif defined(__linux__)
+#include <pthread.h>
+#include <sched.h>
+#endif
 
 namespace {
 
 using namespace pricer;
-using pricer::OptionType;
 
 // Maps IEEE-754 sign-magnitude bits to monotonic unsigned order for ULP distance.
 std::uint64_t ulp_distance(double a, double b) noexcept {
@@ -48,124 +45,54 @@ std::uint64_t ulp_distance(double a, double b) noexcept {
     return oa > ob ? (oa - ob) : (ob - oa);
 }
 
-void test_toolchain_and_cpuid() {
-    std::printf("== Toolchain & CPUID guard ==\n");
+// Compile-time Design C API safety checks:
+// BarrierSpec must be rejected by price_gbm_greeks and price_heston_greeks at compile time.
+template <typename PayoffT>
+concept CanCallGbmGreeks = requires(const MarketParams& mp, const PayoffT& p, const SimConfig& cfg) {
+    price_gbm_greeks(mp, p, cfg);
+};
 
-    check::is_true("pricer_has_avx2_fma", pricer_has_avx2_fma());
+template <typename PayoffT>
+concept CanCallBarrierGreeks = requires(const MarketParams& mp, const PayoffT& p, const SimConfig& cfg) {
+    price_barrier_greeks(mp, p, cfg);
+};
 
-#if defined(__AVX2__)
-    constexpr bool has_avx2_macro = true;
-#else
-    constexpr bool has_avx2_macro = false;
-#endif
-    check::is_true("compiled_with_avx2", has_avx2_macro);
+template <typename PayoffT>
+concept CanCallHestonGreeks = requires(const HestonParams& hp, const PayoffT& p, const SimConfig& cfg) {
+    price_heston_greeks(hp, p, cfg);
+};
 
-#if defined(_MSC_VER)
-    constexpr long cxx_std = _MSVC_LANG;
-#else
+static_assert(CanCallGbmGreeks<EuropeanSpec>);
+static_assert(CanCallGbmGreeks<GeometricAsianSpec>);
+static_assert(CanCallGbmGreeks<ArithmeticAsianSpec>);
+static_assert(CanCallGbmGreeks<LookbackSpec>);
+static_assert(CanCallGbmGreeks<SmoothPayoffSpec>);
+static_assert(!CanCallGbmGreeks<BarrierSpec>);
+static_assert(!CanCallGbmGreeks<PayoffSpec>);
+
+static_assert(CanCallBarrierGreeks<BarrierSpec>);
+static_assert(!CanCallBarrierGreeks<EuropeanSpec>);
+static_assert(!CanCallBarrierGreeks<SmoothPayoffSpec>);
+
+static_assert(CanCallHestonGreeks<EuropeanSpec>);
+static_assert(CanCallHestonGreeks<GeometricAsianSpec>);
+static_assert(CanCallHestonGreeks<ArithmeticAsianSpec>);
+static_assert(CanCallHestonGreeks<LookbackSpec>);
+static_assert(CanCallHestonGreeks<SmoothPayoffSpec>);
+static_assert(!CanCallHestonGreeks<BarrierSpec>);
+static_assert(!CanCallHestonGreeks<PayoffSpec>);
+
+void test_toolchain() {
+    std::printf("== Toolchain & Strip Configuration ==\n");
+
     constexpr long cxx_std = __cplusplus;
-#endif
     check::is_true("cxx23_or_newer", cxx_std >= 202302L);
+    check::is_true("strip_width_is_64", kStrip == 64);
 
 #if defined(PRICER_FAST_TESTS)
     std::printf("note: PRICER_FAST_TESTS is enabled\n");
 #endif
 }
-
-struct MockGBM {
-    static constexpr bool supports_exact_terminal = true;
-    static constexpr bool is_gbm = true;
-    double initial_spot() const noexcept { return 100.0; }
-    double maturity() const noexcept { return 1.0; }
-    double discount_factor() const noexcept { return 0.95; }
-    Vec4d terminal_spot(Vec4d z) const noexcept { return z; }
-    Vec4d step_log(Vec4d log_s, Vec4d z) const noexcept { return log_s + z; }
-};
-
-struct MockHeston {
-    static constexpr bool supports_exact_terminal = false;
-    static constexpr bool is_gbm = false;
-    double initial_spot() const noexcept { return 100.0; }
-    double maturity() const noexcept { return 1.0; }
-    double discount_factor() const noexcept { return 0.95; }
-};
-
-struct MockEuropean {
-    static constexpr bool is_path_dependent = false;
-    static constexpr bool needs_spot_per_step = false;
-    static constexpr bool is_smooth = true;
-    Vec4d evaluate(Vec4d st) const noexcept { return st; }
-};
-
-struct MockAsian {
-    static constexpr bool is_path_dependent = true;
-    static constexpr bool needs_spot_per_step = false;
-    static constexpr bool is_smooth = true;
-    static constexpr bool is_geometric_asian = true;
-    template <typename T> struct State { T acc; };
-    State<Vec4d> init_state(Vec4d) const noexcept { return {Vec4d::zero()}; }
-    void update(State<Vec4d>& st, Vec4d log_s) const noexcept { st.acc += log_s; }
-    Vec4d evaluate(const State<Vec4d>& st, Vec4d, double inv_steps) const noexcept {
-        return st.acc * inv_steps;
-    }
-};
-
-struct MockCustomSmoothPayoff {
-    static constexpr bool is_path_dependent = true;
-    static constexpr bool needs_spot_per_step = false;
-    static constexpr bool is_smooth = true;
-    template <typename T> struct State { T acc; };
-    State<Vec4d> init_state(Vec4d) const noexcept { return {Vec4d::zero()}; }
-    void update(State<Vec4d>& st, Vec4d log_s) const noexcept { st.acc += log_s; }
-    Vec4d evaluate(const State<Vec4d>& st, Vec4d, double inv_steps) const noexcept {
-        return st.acc * inv_steps;
-    }
-};
-
-struct MockBarrier {
-    static constexpr bool is_path_dependent = true;
-    static constexpr bool needs_spot_per_step = false;
-    static constexpr bool is_smooth = false;
-    template <typename T> struct State { Vec4d mask; };
-    State<Vec4d> init_state(Vec4d) const noexcept { return {Vec4d::zero()}; }
-    void update(State<Vec4d>& st, Vec4d log_s) const noexcept { st.mask = bit_or(st.mask, log_s); }
-    Vec4d evaluate(const State<Vec4d>&, Vec4d log_s, double) const noexcept { return log_s; }
-};
-
-static_assert(NumericType<double>);
-static_assert(NumericType<Vec4d>);
-static_assert(NumericType<Dual<double>>);
-static_assert(NumericType<Dual<Vec4d>>);
-static_assert(NumericType<Jet<double, 3>>);
-static_assert(NumericType<Jet<Vec4d, 3>>);
-
-static_assert(SamplingPolicy<StandardSampling>);
-static_assert(SamplingPolicy<AntitheticSampling>);
-static_assert(!StandardSampling::is_antithetic);
-static_assert(AntitheticSampling::is_antithetic);
-
-static_assert(ProcessPolicy<MockGBM>);
-static_assert(ProcessPolicy<MockHeston>);
-static_assert(PayoffPolicy<MockEuropean>);
-static_assert(PayoffPolicy<MockAsian>);
-static_assert(PayoffPolicy<MockCustomSmoothPayoff>);
-static_assert(PayoffPolicy<MockBarrier>);
-
-static_assert(supports_gbm_5_greeks_v<MockGBM, MockEuropean>);
-static_assert(supports_gbm_5_greeks_v<MockGBM, MockAsian>);
-static_assert(!supports_gbm_5_greeks_v<MockGBM, MockCustomSmoothPayoff>);
-static_assert(!supports_gbm_5_greeks_v<MockGBM, MockBarrier>);
-static_assert(!supports_gbm_5_greeks_v<MockHeston, MockEuropean>);
-
-static_assert(supports_barrier_greeks_v<MockGBM, MockBarrier>);
-static_assert(!supports_barrier_greeks_v<MockGBM, MockEuropean>);
-static_assert(!supports_barrier_greeks_v<MockHeston, MockBarrier>);
-
-static_assert(supports_heston_greeks_v<MockHeston, MockEuropean>);
-static_assert(supports_heston_greeks_v<MockHeston, MockAsian>);
-static_assert(supports_heston_greeks_v<MockHeston, MockCustomSmoothPayoff>);
-static_assert(!supports_heston_greeks_v<MockHeston, MockBarrier>);
-static_assert(!supports_heston_greeks_v<MockGBM, MockEuropean>);
 
 void test_types_and_validation() {
     std::printf("\n== Types & Parameter Validation ==\n");
@@ -236,197 +163,178 @@ void test_types_and_validation() {
         HestonParams::create(100.0, 0.05, 0.04, 2.0, 0.04, 0.3, -0.5, -1.0).error() == ValidationError::NonPositiveMaturity);
     check::is_true("heston_q_nan",
         HestonParams::create(100.0, 0.05, 0.04, 2.0, 0.04, 0.3, -0.5, 1.0, qnan).error() == ValidationError::InvalidDividendYield);
+
+    check::is_true("euro_spec_bad_strike",
+        EuropeanSpec::create(OptionType::Call, 0.0).error() == ValidationError::NonPositiveStrike);
+    check::is_true("asian_spec_bad_strike",
+        GeometricAsianSpec::create(OptionType::Put, -10.0).error() == ValidationError::NonPositiveStrike &&
+        ArithmeticAsianSpec::create(OptionType::Call, qnan).error() == ValidationError::NonPositiveStrike);
+    check::is_true("lookback_spec_validation",
+        LookbackSpec::create_fixed(OptionType::Call, 0.0).error() == ValidationError::NonPositiveStrike &&
+        LookbackSpec::create_floating(OptionType::Put).has_value());
 }
 
-void test_avx2_math() {
-    std::printf("\n== Hand-Tuned AVX2 Math Kernels ==\n");
+void test_portable_math() {
+    std::printf("\n== Strip-Mined Portable Math Kernels ==\n");
     constexpr std::size_t N = 100'000;
+    std::vector<double> in(N);
+    std::vector<double> out(N);
+    std::vector<double> out2(N);
 
     {
+        for (std::size_t i = 0; i < N; ++i) {
+            const double t = static_cast<double>(i) / static_cast<double>(N - 1);
+            in[i] = -50.0 + 100.0 * t;
+        }
+        exp_batch(in.data(), out.data(), N);
+
         double max_rel = 0.0;
         std::uint64_t max_ulp = 0;
-        alignas(32) double in[4];
-        alignas(32) double out[4];
-
-        for (std::size_t i = 0; i < N; i += 4) {
-            for (std::size_t k = 0; k < 4; ++k) {
-                const double t = static_cast<double>(i + k) / static_cast<double>(N - 1);
-                in[k] = -50.0 + 100.0 * t;
-            }
-            const Vec4d res = exp_avx2(Vec4d::load_aligned(in));
-            res.store_aligned(out);
-            for (std::size_t k = 0; k < 4; ++k) {
-                const double ref = std::exp(in[k]);
-                const double rel = std::fabs(out[k] - ref) / ref;
-                max_rel = std::max(max_rel, rel);
-                max_ulp = std::max(max_ulp, ulp_distance(out[k], ref));
-            }
+        for (std::size_t i = 0; i < N; ++i) {
+            const double ref = std::exp(in[i]);
+            const double rel = std::fabs(out[i] - ref) / ref;
+            max_rel = std::max(max_rel, rel);
+            max_ulp = std::max(max_ulp, ulp_distance(out[i], ref));
         }
-        std::printf("  exp_avx2 [-50, 50]: max_rel = %.3e, max_ulp = %llu\n",
+        std::printf("  exp_batch [-50, 50]: max_rel = %.3e, max_ulp = %llu\n",
                     max_rel, static_cast<unsigned long long>(max_ulp));
-        check::is_true("exp_avx2_rel_lt_1e-15", max_rel < 1e-15);
-        check::is_true("exp_avx2_ulp_le_4", max_ulp <= 4);
+        check::is_true("exp_batch_rel_lt_1e-15", max_rel < 1e-15);
+        check::is_true("exp_batch_ulp_le_4", max_ulp <= 4);
 
+        for (std::size_t i = 0; i < N; ++i) {
+            const double t = static_cast<double>(i) / static_cast<double>(N - 1);
+            in[i] = -708.396 + (709.08 + 708.396) * t;
+        }
+        exp_batch(in.data(), out.data(), N);
         bool all_finite = true;
-        for (std::size_t i = 0; i < N; i += 4) {
-            for (std::size_t k = 0; k < 4; ++k) {
-                const double t = static_cast<double>(i + k) / static_cast<double>(N - 1);
-                in[k] = -708.396 + (709.08 + 708.396) * t;
-            }
-            exp_avx2(Vec4d::load_aligned(in)).store_aligned(out);
-            for (std::size_t k = 0; k < 4; ++k) {
-                if (!std::isfinite(out[k]) || out[k] <= 0.0) {
-                    all_finite = false;
-                }
+        for (std::size_t i = 0; i < N; ++i) {
+            if (!std::isfinite(out[i]) || out[i] <= 0.0) {
+                all_finite = false;
             }
         }
-        check::is_true("exp_avx2_finite_wide_range", all_finite);
+        check::is_true("exp_batch_finite_wide_range", all_finite);
 
-        const Vec4d edge_in = Vec4d::set(-1000.0, -708.396, 0.0, 1000.0);
-        alignas(32) double edge_out[4];
-        exp_avx2(edge_in).store_aligned(edge_out);
-        alignas(32) double hi_clamp[4];
-        exp_avx2(Vec4d::splat(709.08)).store_aligned(hi_clamp);
-        check::is_true("exp_avx2_clamp_neg1000",
+        const double edge_in[5] = {-1000.0, -708.396, 0.0, 1000.0, 709.08};
+        double edge_out[5]{};
+        exp_batch(edge_in, edge_out, 5);
+        check::is_true("exp_batch_clamp_neg1000",
             std::isfinite(edge_out[0]) && edge_out[0] > 0.0 && edge_out[0] == edge_out[1]);
-        check::is_true("exp_avx2_zero_exact", edge_out[2] == 1.0);
-        check::is_true("exp_avx2_clamp_pos1000",
-            std::isfinite(edge_out[3]) && edge_out[3] == hi_clamp[0]);
+        check::is_true("exp_batch_zero_exact", edge_out[2] == 1.0);
+        check::is_true("exp_batch_clamp_pos1000",
+            std::isfinite(edge_out[3]) && edge_out[3] == edge_out[4]);
     }
 
     {
         const double log_lo = std::log(0x1.0p-53);
         const double log_hi = std::log(1e12);
+        for (std::size_t i = 0; i < N; ++i) {
+            const double t = static_cast<double>(i) / static_cast<double>(N - 1);
+            in[i] = std::exp(log_lo + (log_hi - log_lo) * t);
+        }
+        log_batch(in.data(), out.data(), N);
+
         double max_rel = 0.0;
         std::uint64_t max_ulp = 0;
-        alignas(32) double in[4];
-        alignas(32) double out[4];
-
-        for (std::size_t i = 0; i < N; i += 4) {
-            for (std::size_t k = 0; k < 4; ++k) {
-                const double t = static_cast<double>(i + k) / static_cast<double>(N - 1);
-                in[k] = std::exp(log_lo + (log_hi - log_lo) * t);
-            }
-            log_avx2(Vec4d::load_aligned(in)).store_aligned(out);
-            for (std::size_t k = 0; k < 4; ++k) {
-                const double ref = std::log(in[k]);
-                if (std::fabs(in[k] - 1.0) > 1e-3) {
-                    const double rel = std::fabs(out[k] - ref) / std::fabs(ref);
-                    max_rel = std::max(max_rel, rel);
-                    max_ulp = std::max(max_ulp, ulp_distance(out[k], ref));
-                }
+        for (std::size_t i = 0; i < N; ++i) {
+            const double ref = std::log(in[i]);
+            if (std::fabs(in[i] - 1.0) > 1e-3) {
+                const double rel = std::fabs(out[i] - ref) / std::fabs(ref);
+                max_rel = std::max(max_rel, rel);
+                max_ulp = std::max(max_ulp, ulp_distance(out[i], ref));
             }
         }
-        std::printf("  log_avx2 [2^-53, 1e12]: max_rel = %.3e, max_ulp = %llu\n",
+        std::printf("  log_batch [2^-53, 1e12]: max_rel = %.3e, max_ulp = %llu\n",
                     max_rel, static_cast<unsigned long long>(max_ulp));
-        check::is_true("log_avx2_rel_lt_1e-15", max_rel < 1e-15);
-        check::is_true("log_avx2_ulp_le_4", max_ulp <= 4);
+        check::is_true("log_batch_rel_lt_1e-15", max_rel < 1e-15);
+        check::is_true("log_batch_ulp_le_4", max_ulp <= 4);
 
-        double max_abs_near1 = 0.0;
-        for (std::size_t i = 0; i < N; i += 4) {
-            for (std::size_t k = 0; k < 4; ++k) {
-                const double t = static_cast<double>(i + k) / static_cast<double>(N - 1);
-                in[k] = 0.5 + 1.5 * t;
-            }
-            log_avx2(Vec4d::load_aligned(in)).store_aligned(out);
-            for (std::size_t k = 0; k < 4; ++k) {
-                const double ref = std::log(in[k]);
-                max_abs_near1 = std::max(max_abs_near1, std::fabs(out[k] - ref));
-            }
+        for (std::size_t i = 0; i < N; ++i) {
+            const double t = static_cast<double>(i) / static_cast<double>(N - 1);
+            in[i] = 0.5 + 1.5 * t;
         }
-        std::printf("  log_avx2 [0.5, 2.0]:    max_abs = %.3e\n", max_abs_near1);
-        check::is_true("log_avx2_near1_abs_lt_1e-15", max_abs_near1 < 1e-15);
+        log_batch(in.data(), out.data(), N);
+        double max_abs_near1 = 0.0;
+        for (std::size_t i = 0; i < N; ++i) {
+            max_abs_near1 = std::max(max_abs_near1, std::fabs(out[i] - std::log(in[i])));
+        }
+        std::printf("  log_batch [0.5, 2.0]:    max_abs = %.3e\n", max_abs_near1);
+        check::is_true("log_batch_near1_abs_lt_1e-15", max_abs_near1 < 1e-15);
 
-        const Vec4d edge_in = Vec4d::set(0x1.0p-53, 1.0 - 0x1.0p-53, 1.0, 1e12);
-        alignas(32) double edge_out[4];
-        log_avx2(edge_in).store_aligned(edge_out);
-        check::close("log_avx2_edge_2m53", edge_out[0], std::log(0x1.0p-53), 1e-14);
-        check::close("log_avx2_edge_1m2m53", edge_out[1], std::log(1.0 - 0x1.0p-53), 1e-16);
-        check::is_true("log_avx2_edge_one_exact", edge_out[2] == 0.0);
-        check::close("log_avx2_edge_1e12", edge_out[3], std::log(1e12), 1e-14);
+        const double edge_in[4] = {0x1.0p-53, 1.0 - 0x1.0p-53, 1.0, 1e12};
+        double edge_out[4]{};
+        log_batch(edge_in, edge_out, 4);
+        check::close("log_batch_edge_2m53", edge_out[0], std::log(0x1.0p-53), 1e-14);
+        check::close("log_batch_edge_1m2m53", edge_out[1], std::log(1.0 - 0x1.0p-53), 1e-16);
+        check::is_true("log_batch_edge_one_exact", edge_out[2] == 0.0);
+        check::close("log_batch_edge_1e12", edge_out[3], std::log(1e12), 1e-14);
     }
 
     {
         constexpr double two_pi = 2.0 * std::numbers::pi;
+        for (std::size_t i = 0; i < N; ++i) {
+            const double t = static_cast<double>(i) / static_cast<double>(N - 1);
+            in[i] = -two_pi + 2.0 * two_pi * t;
+        }
+        sincos_batch(in.data(), out.data(), out2.data(), N);
+
         double max_sin_abs = 0.0;
         double max_cos_abs = 0.0;
-        alignas(32) double in[4];
-        alignas(32) double out_s[4];
-        alignas(32) double out_c[4];
-
-        for (std::size_t i = 0; i < N; i += 4) {
-            for (std::size_t k = 0; k < 4; ++k) {
-                const double t = static_cast<double>(i + k) / static_cast<double>(N - 1);
-                in[k] = -two_pi + 2.0 * two_pi * t;
-            }
-            Vec4d vs, vc;
-            sincos_avx2(Vec4d::load_aligned(in), vs, vc);
-            vs.store_aligned(out_s);
-            vc.store_aligned(out_c);
-            for (std::size_t k = 0; k < 4; ++k) {
-                max_sin_abs = std::max(max_sin_abs, std::fabs(out_s[k] - std::sin(in[k])));
-                max_cos_abs = std::max(max_cos_abs, std::fabs(out_c[k] - std::cos(in[k])));
-            }
+        for (std::size_t i = 0; i < N; ++i) {
+            max_sin_abs = std::max(max_sin_abs, std::fabs(out[i] - std::sin(in[i])));
+            max_cos_abs = std::max(max_cos_abs, std::fabs(out2[i] - std::cos(in[i])));
         }
-        std::printf("  sincos_avx2 [-2pi, 2pi]: max_sin_abs = %.3e, max_cos_abs = %.3e\n",
+        std::printf("  sincos_batch [-2pi, 2pi]: max_sin_abs = %.3e, max_cos_abs = %.3e\n",
                     max_sin_abs, max_cos_abs);
         check::is_true("sincos_sin_abs_lt_1e-15", max_sin_abs < 1e-15);
         check::is_true("sincos_cos_abs_lt_1e-15", max_cos_abs < 1e-15);
     }
 
     {
+        for (std::size_t i = 0; i < N; ++i) {
+            const double t = static_cast<double>(i) / static_cast<double>(N - 1);
+            in[i] = -8.0 + 16.0 * t;
+        }
+        norm_cdf_batch(in.data(), out.data(), N);
         double max_abs = 0.0;
-        alignas(32) double in[4];
-        alignas(32) double out[4];
-
-        for (std::size_t i = 0; i < N; i += 4) {
-            for (std::size_t k = 0; k < 4; ++k) {
-                const double t = static_cast<double>(i + k) / static_cast<double>(N - 1);
-                in[k] = -8.0 + 16.0 * t;
-            }
-            norm_cdf_avx2(Vec4d::load_aligned(in)).store_aligned(out);
-            for (std::size_t k = 0; k < 4; ++k) {
-                const double ref = norm_cdf(in[k]);
-                max_abs = std::max(max_abs, std::fabs(out[k] - ref));
-            }
+        for (std::size_t i = 0; i < N; ++i) {
+            max_abs = std::max(max_abs, std::fabs(out[i] - norm_cdf(in[i])));
         }
 
+        for (std::size_t i = 0; i < N; ++i) {
+            const double t = static_cast<double>(i) / static_cast<double>(N - 1);
+            in[i] = -20.0 + 20.0 * t;
+        }
+        norm_cdf_batch(in.data(), out.data(), N);
         double max_rel_left = 0.0;
-        for (std::size_t i = 0; i < N; i += 4) {
-            for (std::size_t k = 0; k < 4; ++k) {
-                const double t = static_cast<double>(i + k) / static_cast<double>(N - 1);
-                in[k] = -20.0 + 20.0 * t;
-            }
-            norm_cdf_avx2(Vec4d::load_aligned(in)).store_aligned(out);
-            for (std::size_t k = 0; k < 4; ++k) {
-                const double ref = norm_cdf(in[k]);
-                const double rel = std::fabs(out[k] - ref) / ref;
-                max_rel_left = std::max(max_rel_left, rel);
-            }
+        for (std::size_t i = 0; i < N; ++i) {
+            const double ref = norm_cdf(in[i]);
+            max_rel_left = std::max(max_rel_left, std::fabs(out[i] - ref) / ref);
         }
-        std::printf("  norm_cdf_avx2 [-8, 8] abs = %.3e, [-20, 0] rel = %.3e\n",
+        std::printf("  norm_cdf_batch [-8, 8] abs = %.3e, [-20, 0] rel = %.3e\n",
                     max_abs, max_rel_left);
         check::is_true("norm_cdf_abs_lt_1e-14", max_abs < 1e-14);
         check::is_true("norm_cdf_left_rel_lt_1e-13", max_rel_left < 1e-13);
 
-        alignas(32) double edge[4];
-        norm_cdf_avx2(Vec4d::set(-50.0, 0.0, 50.0, -1e100)).store_aligned(edge);
+        const double edge_in[4] = {-50.0, 0.0, 50.0, -1e100};
+        double edge[4]{};
+        norm_cdf_batch(edge_in, edge, 4);
         check::is_true("norm_cdf_edge_neg50", edge[0] == 0.0);
         check::is_true("norm_cdf_edge_zero", edge[1] == 0.5);
         check::is_true("norm_cdf_edge_pos50", edge[2] == 1.0);
         check::is_true("norm_cdf_edge_huge_neg", edge[3] == 0.0);
 
         const double qnan = std::numeric_limits<double>::quiet_NaN();
-        alignas(32) double nan_exp[4], nan_log[4], nan_cdf[4], nan_pdf[4];
-        exp_avx2(Vec4d::set(qnan, 0.0, -1000.0, 1000.0)).store_aligned(nan_exp);
-        log_avx2(Vec4d::set(qnan, 0.0, -1.0, 1.0)).store_aligned(nan_log);
-        Vec4d v_cdf, v_pdf;
-        norm_cdf_and_pdf_avx2(Vec4d::set(qnan, 0.0, -50.0, 50.0), v_cdf, v_pdf);
-        v_cdf.store_aligned(nan_cdf);
-        v_pdf.store_aligned(nan_pdf);
-        check::is_true("exp_avx2_propagates_nan",
+        const double nan_exp_in[4] = {qnan, 0.0, -1000.0, 1000.0};
+        const double nan_log_in[4] = {qnan, 0.0, -1.0, 1.0};
+        const double nan_cdf_in[4] = {qnan, 0.0, -50.0, 50.0};
+        double nan_exp[4]{}, nan_log[4]{}, nan_cdf[4]{}, nan_pdf[4]{};
+        exp_batch(nan_exp_in, nan_exp, 4);
+        log_batch(nan_log_in, nan_log, 4);
+        norm_cdf_and_pdf_batch(nan_cdf_in, nan_cdf, nan_pdf, 4);
+
+        check::is_true("exp_batch_propagates_nan",
             std::isnan(nan_exp[0]) && nan_exp[1] == 1.0 && std::isfinite(nan_exp[2]) && std::isfinite(nan_exp[3]));
-        check::is_true("log_avx2_propagates_nan_nonpos",
+        check::is_true("log_batch_propagates_nan_nonpos",
             std::isnan(nan_log[0]) && std::isnan(nan_log[1]) && std::isnan(nan_log[2]) && nan_log[3] == 0.0);
         check::is_true("norm_cdf_pdf_propagates_nan",
             std::isnan(nan_cdf[0]) && std::isnan(nan_pdf[0]) &&
@@ -435,35 +343,33 @@ void test_avx2_math() {
 }
 
 void test_xoshiro_and_box_muller() {
-    std::printf("\n== Xoshiro256++ x4 & Box-Muller ==\n");
+    std::printf("\n== Xoshiro256++ 64-Lane Strip & Box-Muller ==\n");
 
     {
         constexpr std::uint64_t seed = 123456789ULL;
         constexpr std::uint64_t chunk_id = 7ULL;
-        Xoshiro256PlusPlusX4 vec_rng = Xoshiro256PlusPlusX4::from_chunk(seed, chunk_id);
+        ChunkRng vec_rng = ChunkRng::from_chunk(seed, chunk_id);
 
-        std::array<Xoshiro256PlusPlus, 4> scalar_rngs;
-        for (std::uint64_t i = 0; i < 4; ++i) {
-            scalar_rngs[static_cast<std::size_t>(i)] =
-                Xoshiro256PlusPlus(seed ^ mix64((chunk_id << 2) | i));
+        std::array<Xoshiro256PlusPlus, kStrip> scalar_rngs;
+        for (std::size_t i = 0; i < kStrip; ++i) {
+            scalar_rngs[i] = Xoshiro256PlusPlus(
+                seed ^ mix64(chunk_id * static_cast<std::uint64_t>(kStrip) + static_cast<std::uint64_t>(i)));
         }
 
         bool bits_match = true;
         bool u01_match = true;
-        alignas(32) std::uint64_t v_words[4];
-        alignas(32) double v_u01[4];
+        alignas(64) std::uint64_t v_words[kStrip];
+        alignas(64) double v_u01[kStrip];
 
-        for (int step = 0; step < 5000; ++step) {
-            const __m256i vw = vec_rng.next_u64x4();
-            _mm256_store_si256(reinterpret_cast<__m256i*>(v_words), vw);
-            for (std::size_t lane = 0; lane < 4; ++lane) {
+        for (int step = 0; step < 500; ++step) {
+            vec_rng.next_u64(v_words);
+            for (std::size_t lane = 0; lane < kStrip; ++lane) {
                 if (v_words[lane] != scalar_rngs[lane].next()) {
                     bits_match = false;
                 }
             }
-            const Vec4d vu = vec_rng.next_uniform_open01();
-            vu.store_aligned(v_u01);
-            for (std::size_t lane = 0; lane < 4; ++lane) {
+            vec_rng.next_uniform_open01(v_u01);
+            for (std::size_t lane = 0; lane < kStrip; ++lane) {
                 const double su = scalar_rngs[lane].next_uniform_open01();
                 if (std::bit_cast<std::uint64_t>(v_u01[lane]) != std::bit_cast<std::uint64_t>(su)) {
                     u01_match = false;
@@ -473,8 +379,8 @@ void test_xoshiro_and_box_muller() {
                 }
             }
         }
-        check::is_true("xoshiro_x4_bit_exact_u64", bits_match);
-        check::is_true("xoshiro_x4_bit_exact_u01", u01_match);
+        check::is_true("xoshiro_strip64_bit_exact_u64", bits_match);
+        check::is_true("xoshiro_strip64_bit_exact_u01", u01_match);
     }
 
     {
@@ -523,13 +429,14 @@ void test_xoshiro_and_box_muller() {
     }
 
     {
-        const __m256i extreme_bits = _mm256_setr_epi64x(
-            0LL,
-            static_cast<long long>(~0ULL),
-            static_cast<long long>(1ULL << 12),
-            static_cast<long long>(1ULL << 63));
-        alignas(32) double u[4];
-        Xoshiro256PlusPlusX4::bits_to_open01(extreme_bits).store_aligned(u);
+        const std::uint64_t extreme_bits[4] = {
+            0ULL,
+            ~0ULL,
+            1ULL << 12,
+            1ULL << 63,
+        };
+        double u[4]{};
+        ChunkRng::bits_to_open01_batch(extreme_bits, u, 4);
         check::is_true("u01_zero_bits_strictly_pos", u[0] == 0x1.0p-53 && u[0] > 0.0);
         check::is_true("u01_allones_strictly_lt1", u[1] == (1.0 - 0x1.0p-53) && u[1] < 1.0);
         check::is_true("u01_symmetric_endpoints", (u[0] + u[1]) == 1.0);
@@ -538,14 +445,10 @@ void test_xoshiro_and_box_muller() {
 
     {
         constexpr double u1_ext = 0x1.0p-53;
-        constexpr double u2_vals[4] = {0.0, 0.125, 0.37, 1.0 - 0x1.0p-53};
-        const Vec4d vu1 = Vec4d::splat(u1_ext);
-        const Vec4d vu2 = Vec4d::set(u2_vals[0], u2_vals[1], u2_vals[2], u2_vals[3]);
-        Vec4d z0, z1;
-        BoxMullerAVX2::from_uniforms(vu1, vu2, z0, z1);
-        alignas(32) double out0[4], out1[4];
-        z0.store_aligned(out0);
-        z1.store_aligned(out1);
+        const double u1_vals[4] = {u1_ext, u1_ext, u1_ext, u1_ext};
+        const double u2_vals[4] = {0.0, 0.125, 0.37, 1.0 - 0x1.0p-53};
+        double out0[4]{}, out1[4]{};
+        ChunkRng::box_muller_from_uniforms(u1_vals, u2_vals, out0, out1, 4);
 
         double max_err = 0.0;
         bool all_ok = true;
@@ -570,19 +473,15 @@ void test_xoshiro_and_box_muller() {
         std::size_t tail_gt3 = 0;
         std::size_t tail_gt4 = 0;
 
-        double sum1 = 0.0;
-        double sum2 = 0.0;
-        double sum3 = 0.0;
-        double sum4 = 0.0;
+        double sum1 = 0.0, sum2 = 0.0, sum3 = 0.0, sum4 = 0.0;
+        ChunkRng rng = ChunkRng::from_chunk(42ULL, 0ULL);
+        alignas(64) double buf[2 * kStrip];
 
-        Xoshiro256PlusPlusX4 rng = Xoshiro256PlusPlusX4::from_chunk(42ULL, 0ULL);
-        alignas(32) double buf[8];
-        for (std::size_t i = 0; i < kSamples; i += 8) {
-            Vec4d z0, z1;
-            rng.next_normals_pair(z0, z1);
-            z0.store_aligned(buf);
-            z1.store_aligned(buf + 4);
-            for (int k = 0; k < 8; ++k) {
+        std::size_t count = 0;
+        while (count < kSamples) {
+            rng.next_normals_pair(buf, buf + kStrip);
+            const std::size_t take = std::min(2 * kStrip, kSamples - count);
+            for (std::size_t k = 0; k < take; ++k) {
                 const double z = buf[k];
                 const double z2 = z * z;
                 sum1 += z;
@@ -600,6 +499,7 @@ void test_xoshiro_and_box_muller() {
                 if (b >= kBins) b = kBins - 1;
                 ++bins[static_cast<std::size_t>(b)];
             }
+            count += take;
         }
 
         const double dn = static_cast<double>(kSamples);
@@ -614,8 +514,8 @@ void test_xoshiro_and_box_muller() {
 
         const double expected = dn / static_cast<double>(kBins);
         double chi2 = 0.0;
-        for (std::size_t count : bins) {
-            const double diff = static_cast<double>(count) - expected;
+        for (std::size_t c : bins) {
+            const double diff = static_cast<double>(c) - expected;
             chi2 += (diff * diff) / expected;
         }
 
@@ -647,16 +547,14 @@ T test_composite_fn(T s, T sigma, T r, double K, double tau) noexcept {
     const T vol_sqrt_t = sigma * sqrt_t;
     const T d1 = (log(s / K) + (r + 0.5 * sigma * sigma) * tau) / vol_sqrt_t;
     const T d2 = d1 - vol_sqrt_t;
-    const T bs = s * norm_cdf(d1) - K * exp(-r * tau) * norm_cdf(d2);
-    return bs;
+    return s * norm_cdf(d1) - K * exp(-r * tau) * norm_cdf(d2);
 }
 
 void test_dual_and_jet() {
-    std::printf("\n== Dual & Jet Automatic Differentiation ==\n");
+    std::printf("\n== Scalar Dual & Jet Automatic Differentiation ==\n");
 
     constexpr double K = 100.0;
     constexpr double tau = 1.25;
-    // 4-point O(h^4) central difference stencil.
     auto central_fd4 = [](auto fn, double x, double h) noexcept -> double {
         return (-fn(x + 2.0 * h) + 8.0 * fn(x + h) - 8.0 * fn(x - h) + fn(x - 2.0 * h))
                / (12.0 * h);
@@ -705,73 +603,44 @@ void test_dual_and_jet() {
         const double sigs[4]  = {0.15, 0.25, 0.30, 0.40};
         const double rates[4] = {-0.01, 0.02, 0.05, 0.08};
 
-        const Vec4d vS = Vec4d::set(spots[0], spots[1], spots[2], spots[3]);
-        const Vec4d vV = Vec4d::set(sigs[0], sigs[1], sigs[2], sigs[3]);
-        const Vec4d vR = Vec4d::set(rates[0], rates[1], rates[2], rates[3]);
-
-        const auto dual_vec = test_composite_fn(
-            Dual<Vec4d>::variable(vS),
-            Dual<Vec4d>::constant(vV),
-            Dual<Vec4d>::constant(vR),
-            K, tau);
-
-        const auto jet_vec = test_composite_fn(
-            Jet<Vec4d, 3>::variable<0>(vS),
-            Jet<Vec4d, 3>::variable<1>(vV),
-            Jet<Vec4d, 3>::variable<2>(vR),
-            K, tau);
-
-        alignas(32) double dv_val[4], dv_d[4];
-        alignas(32) double j_val[4], j_d0[4], j_d1[4], j_d2[4];
-        dual_vec.val.store_aligned(dv_val);
-        dual_vec.d.store_aligned(dv_d);
-        jet_vec.val.store_aligned(j_val);
-        jet_vec.d[0].store_aligned(j_d0);
-        jet_vec.d[1].store_aligned(j_d1);
-        jet_vec.d[2].store_aligned(j_d2);
-
-        double max_dual_err = 0.0;
         double max_jet_err = 0.0;
         for (int k = 0; k < 4; ++k) {
+            const auto jet = test_composite_fn(
+                Jet<double, 3>::variable<0>(spots[k]),
+                Jet<double, 3>::variable<1>(sigs[k]),
+                Jet<double, 3>::variable<2>(rates[k]),
+                K, tau);
             const double ref = test_composite_fn(spots[k], sigs[k], rates[k], K, tau);
             const double fd0 = central_fd4([&](double s) { return test_composite_fn(s, sigs[k], rates[k], K, tau); }, spots[k], h_s);
             const double fd1 = central_fd4([&](double v) { return test_composite_fn(spots[k], v, rates[k], K, tau); }, sigs[k], h_v);
             const double fd2 = central_fd4([&](double r) { return test_composite_fn(spots[k], sigs[k], r, K, tau); }, rates[k], h_r);
 
-            max_dual_err = std::max(max_dual_err, std::fabs(dv_val[k] - ref));
-            max_dual_err = std::max(max_dual_err, std::fabs(dv_d[k] - fd0));
-            max_jet_err = std::max(max_jet_err, std::fabs(j_val[k] - ref));
-            max_jet_err = std::max(max_jet_err, std::fabs(j_d0[k] - fd0));
-            max_jet_err = std::max(max_jet_err, std::fabs(j_d1[k] - fd1));
-            max_jet_err = std::max(max_jet_err, std::fabs(j_d2[k] - fd2));
+            max_jet_err = std::max(max_jet_err, std::fabs(jet.val - ref));
+            max_jet_err = std::max(max_jet_err, std::fabs(jet.d[0] - fd0));
+            max_jet_err = std::max(max_jet_err, std::fabs(jet.d[1] - fd1));
+            max_jet_err = std::max(max_jet_err, std::fabs(jet.d[2] - fd2));
         }
-        std::printf("  Dual<Vec4d> max_err = %.3e, Jet<Vec4d,3> max_err = %.3e\n",
-                    max_dual_err, max_jet_err);
-        check::is_true("dual_vec4d_lt_1e-9", max_dual_err < 1e-9);
-        check::is_true("jet_vec4d_3_lt_1e-9", max_jet_err < 1e-9);
+        std::printf("  Jet<double,3> max_err = %.3e\n", max_jet_err);
+        check::is_true("jet_double_3_lt_1e-9", max_jet_err < 1e-9);
 
-        const auto s_jet = Jet<Vec4d, 3>::variable<0>(vS);
-        const auto payoff = max(s_jet - K, 0.0);
-        alignas(32) double p_val[4], p_d0[4];
-        payoff.val.store_aligned(p_val);
-        payoff.d[0].store_aligned(p_d0);
-        check::is_true("jet_vec4d_max_branchless",
-            p_val[0] == 0.0 && p_d0[0] == 0.0 &&
-            p_val[1] == 0.0 && p_d0[1] == 0.0 &&
-            p_val[2] == 5.0 && p_d0[2] == 1.0 &&
-            p_val[3] == 30.0 && p_d0[3] == 1.0);
+        bool max_ok = true;
+        const double want_val[4] = {0.0, 0.0, 5.0, 30.0};
+        const double want_d0[4]  = {0.0, 0.0, 1.0, 1.0};
+        for (int k = 0; k < 4; ++k) {
+            const auto payoff = max(Jet<double, 3>::variable<0>(spots[k]) - K, 0.0);
+            max_ok = max_ok && (payoff.val == want_val[k]) && (payoff.d[0] == want_d0[k]);
+        }
+        check::is_true("jet_double_max_kink", max_ok);
     }
 }
 
 void test_black_scholes_chain_and_iv() {
-    std::printf("\n== Black-Scholes SoA Chain, Closed-Form Greeks & AVX2 IV ==\n");
-
-    using OptType = pricer::OptionType;
+    std::printf("\n== Black-Scholes SoA Chain, Closed-Form Greeks & Strip-Mined IV ==\n");
 
     {
         OptionChainSoA chain13(13);
         ChainGreeksSoA greeks13(13);
-        check::is_true("soa_padded_n_13_is_16", chain13.padded_n == 16 && greeks13.padded_n == 16);
+        check::is_true("soa_padded_n_13_is_64", chain13.padded_n == 64 && greeks13.padded_n == 64);
 
         auto is_64b_aligned = [](const void* p) noexcept -> bool {
             return (reinterpret_cast<std::uintptr_t>(p) % 64U) == 0U;
@@ -787,22 +656,23 @@ void test_black_scholes_chain_and_iv() {
 
         bool tail_ok = true;
         for (std::size_t n : {std::size_t{0}, std::size_t{1}, std::size_t{3},
-                              std::size_t{5}, std::size_t{7}, std::size_t{13}}) {
+                              std::size_t{5}, std::size_t{7}, std::size_t{13},
+                              std::size_t{63}, std::size_t{64}, std::size_t{65}, std::size_t{131}}) {
             OptionChainSoA c(n);
             ChainGreeksSoA g(n);
             std::vector<double> p(n);
             std::vector<double> iv(n);
             for (std::size_t i = 0; i < n; ++i) {
-                const double K = 85.0 + 3.0 * static_cast<double>(i);
-                const double sig = 0.15 + 0.02 * static_cast<double>(i);
+                const double K = 75.0 + 0.4 * static_cast<double>(i);
+                const double sig = 0.15 + 0.002 * static_cast<double>(i);
                 c.set(i, 100.0, K, 0.03, 0.01, sig, 0.75);
             }
-            price_chain_avx2<OptType::Call>(c, p.data());
-            price_and_greeks_chain_avx2<OptType::Call>(c, g);
-            implied_vol_chain_avx2<OptType::Call>(c, p.data(), iv.data());
+            price_chain(OptionType::Call, c, p.data());
+            price_and_greeks_chain(OptionType::Call, c, g);
+            implied_vol_chain(OptionType::Call, c, p.data(), iv.data());
             for (std::size_t i = 0; i < n; ++i) {
-                const double ref_p = black_scholes_price<OptType::Call>(
-                    c.spot[i], c.strike[i], c.rate[i], c.div_yield[i], c.vol[i], c.tau[i]);
+                const double ref_p = black_scholes_price(
+                    OptionType::Call, c.spot[i], c.strike[i], c.rate[i], c.div_yield[i], c.vol[i], c.tau[i]);
                 if (!std::isfinite(p[i]) || std::fabs(p[i] - ref_p) > 1e-12 ||
                     std::fabs(g.price[i] - ref_p) > 1e-12 ||
                     !std::isfinite(iv[i]) || std::fabs(iv[i] - c.vol[i]) > 1e-11) {
@@ -810,7 +680,7 @@ void test_black_scholes_chain_and_iv() {
                 }
             }
         }
-        check::is_true("soa_non_multiple_of_4_tails", tail_ok);
+        check::is_true("soa_non_multiple_of_64_tails", tail_ok);
     }
 
     {
@@ -832,18 +702,13 @@ void test_black_scholes_chain_and_iv() {
             chain.set(i, S, K, r, q, sigma, tau);
         }
 
-        price_chain_avx2<OptType::Call>(chain, p_call);
-        price_chain_avx2<OptType::Put>(chain, p_put);
-        price_and_greeks_chain_avx2<OptType::Call>(chain, g_call);
-        price_and_greeks_chain_avx2<OptType::Put>(chain, g_put);
+        price_chain(OptionType::Call, chain, p_call);
+        price_chain(OptionType::Put, chain, p_put);
+        price_and_greeks_chain(OptionType::Call, chain, g_call);
+        price_and_greeks_chain(OptionType::Put, chain, g_put);
 
-        double max_pcp = 0.0;
-        double max_pcp_g = 0.0;
-        double max_delta_par = 0.0;
-        double max_gamma_eq = 0.0;
-        double max_vega_eq = 0.0;
-        double max_theta_par = 0.0;
-        double max_rho_par = 0.0;
+        double max_pcp = 0.0, max_pcp_g = 0.0, max_delta_par = 0.0;
+        double max_gamma_eq = 0.0, max_vega_eq = 0.0, max_theta_par = 0.0, max_rho_par = 0.0;
 
         for (std::size_t i = 0; i < N; ++i) {
             const double S = chain.spot[i];
@@ -893,57 +758,46 @@ void test_black_scholes_chain_and_iv() {
             chain.set(i, S, K, r, q, sigma, tau);
         }
 
-        price_and_greeks_chain_avx2<OptType::Call>(chain, g_call);
-        price_and_greeks_chain_avx2<OptType::Put>(chain, g_put);
+        price_and_greeks_chain(OptionType::Call, chain, g_call);
+        price_and_greeks_chain(OptionType::Put, chain, g_put);
 
         double max_jet_err = 0.0;
         double max_dual_theta_err = 0.0;
-        for (std::size_t i = 0; i < N; i += 4) {
-            const Vec4d vS = Vec4d::load_aligned(chain.spot.data() + i);
-            const Vec4d vK = Vec4d::load_aligned(chain.strike.data() + i);
-            const Vec4d vr = Vec4d::load_aligned(chain.rate.data() + i);
-            const Vec4d vq = Vec4d::load_aligned(chain.div_yield.data() + i);
-            const Vec4d vs = Vec4d::load_aligned(chain.vol.data() + i);
-            const Vec4d vt = Vec4d::load_aligned(chain.tau.data() + i);
+        for (std::size_t i = 0; i < N; ++i) {
+            const double S = chain.spot[i];
+            const double K = chain.strike[i];
+            const double r = chain.rate[i];
+            const double q = chain.div_yield[i];
+            const double sig = chain.vol[i];
+            const double tau = chain.tau[i];
 
-            auto check_ad_type = [&]<OptType Type>(const ChainGreeksSoA& g) {
-                const auto jet = black_scholes_price<Type>(
-                    Jet<Vec4d, 3>::variable<0>(vS),
-                    Jet<Vec4d, 3>::constant(vK),
-                    Jet<Vec4d, 3>::variable<2>(vr),
-                    Jet<Vec4d, 3>::constant(vq),
-                    Jet<Vec4d, 3>::variable<1>(vs),
-                    Jet<Vec4d, 3>::constant(vt));
+            auto check_ad_type = [&]<OptionType Type>(const ChainGreeksSoA& g) {
+                const auto jet = black_scholes_price_ad<Type>(
+                    Jet<double, 3>::variable<0>(S),
+                    Jet<double, 3>::constant(K),
+                    Jet<double, 3>::variable<2>(r),
+                    Jet<double, 3>::constant(q),
+                    Jet<double, 3>::variable<1>(sig),
+                    Jet<double, 3>::constant(tau));
 
-                const auto dual_t = black_scholes_price<Type>(
-                    Dual<Vec4d>::constant(vS),
-                    Dual<Vec4d>::constant(vK),
-                    Dual<Vec4d>::constant(vr),
-                    Dual<Vec4d>::constant(vq),
-                    Dual<Vec4d>::constant(vs),
-                    Dual<Vec4d>::variable(vt));
+                const auto dual_t = black_scholes_price_ad<Type>(
+                    Dual<double>::constant(S),
+                    Dual<double>::constant(K),
+                    Dual<double>::constant(r),
+                    Dual<double>::constant(q),
+                    Dual<double>::constant(sig),
+                    Dual<double>::variable(tau));
 
-                alignas(32) double jp[4], jd[4], jv[4], jr[4], dt[4];
-                jet.val.store_aligned(jp);
-                jet.d[0].store_aligned(jd);
-                jet.d[1].store_aligned(jv);
-                jet.d[2].store_aligned(jr);
-                (-dual_t.d).store_aligned(dt);
-
-                for (std::size_t k = 0; k < 4; ++k) {
-                    const std::size_t idx = i + k;
-                    max_jet_err = std::max(max_jet_err, std::fabs(g.price[idx] - jp[k]));
-                    max_jet_err = std::max(max_jet_err, std::fabs(g.delta[idx] - jd[k]));
-                    max_jet_err = std::max(max_jet_err, std::fabs(g.vega[idx] - jv[k]));
-                    max_jet_err = std::max(max_jet_err, std::fabs(g.rho[idx] - jr[k]));
-                    max_dual_theta_err = std::max(max_dual_theta_err, std::fabs(g.theta[idx] - dt[k]));
-                }
+                max_jet_err = std::max(max_jet_err, std::fabs(g.price[i] - jet.val));
+                max_jet_err = std::max(max_jet_err, std::fabs(g.delta[i] - jet.d[0]));
+                max_jet_err = std::max(max_jet_err, std::fabs(g.vega[i] - jet.d[1]));
+                max_jet_err = std::max(max_jet_err, std::fabs(g.rho[i] - jet.d[2]));
+                max_dual_theta_err = std::max(max_dual_theta_err, std::fabs(g.theta[i] - (-dual_t.d)));
             };
-            check_ad_type.template operator()<OptType::Call>(g_call);
-            check_ad_type.template operator()<OptType::Put>(g_put);
+            check_ad_type.template operator()<OptionType::Call>(g_call);
+            check_ad_type.template operator()<OptionType::Put>(g_put);
         }
 
-        // Step sizes scaled to variable magnitude (h_gamma ~ eps^(1/4) * S) to balance truncation vs roundoff.
         double max_fd_delta = 0.0, max_fd_gamma = 0.0, max_fd_vega = 0.0;
         double max_fd_theta = 0.0, max_fd_rho = 0.0;
         for (std::size_t i = 0; i < 128; ++i) {
@@ -960,9 +814,9 @@ void test_black_scholes_chain_and_iv() {
             const double h_r = 2e-6;
             const double h_t = 1e-5 * tau;
 
-            auto check_fd_type = [&]<OptType Type>(const ChainGreeksSoA& g) {
+            auto check_fd_type = [&](OptionType type, const ChainGreeksSoA& g) {
                 auto P = [&](double s_, double r_, double sig_, double t_) {
-                    return black_scholes_price<Type>(s_, K, r_, q, sig_, t_);
+                    return black_scholes_price(type, s_, K, r_, q, sig_, t_);
                 };
                 const double p0 = P(S, r, sig, tau);
                 const double fd_delta = (P(S + h_s, r, sig, tau) - P(S - h_s, r, sig, tau)) / (2.0 * h_s);
@@ -977,8 +831,8 @@ void test_black_scholes_chain_and_iv() {
                 max_fd_theta = std::max(max_fd_theta, std::fabs(g.theta[i] - fd_theta));
                 max_fd_rho   = std::max(max_fd_rho,   std::fabs(g.rho[i]   - fd_rho));
             };
-            check_fd_type.template operator()<OptType::Call>(g_call);
-            check_fd_type.template operator()<OptType::Put>(g_put);
+            check_fd_type(OptionType::Call, g_call);
+            check_fd_type(OptionType::Put, g_put);
         }
         const double max_fd_err = std::max({max_fd_delta, max_fd_gamma, max_fd_vega, max_fd_theta, max_fd_rho});
 
@@ -999,11 +853,11 @@ void test_black_scholes_chain_and_iv() {
         exp_chain.set(3, 110.0, 100.0, 0.05, 0.02, 0.00, 1.0);
 
         ChainGreeksSoA gc(4), gp(4);
-        AlignedBuffer pc(4), pp(4);
-        price_chain_avx2<OptType::Call>(exp_chain, pc);
-        price_chain_avx2<OptType::Put>(exp_chain, pp);
-        price_and_greeks_chain_avx2<OptType::Call>(exp_chain, gc);
-        price_and_greeks_chain_avx2<OptType::Put>(exp_chain, gp);
+        AlignedBuffer pc(exp_chain.padded_n), pp(exp_chain.padded_n);
+        price_chain(OptionType::Call, exp_chain, pc);
+        price_chain(OptionType::Put, exp_chain, pp);
+        price_and_greeks_chain(OptionType::Call, exp_chain, gc);
+        price_and_greeks_chain(OptionType::Put, exp_chain, gp);
 
         const bool call_exp_ok =
             pc[0] == 20.0 && pc[1] == 0.0 && pc[2] == 0.0 &&
@@ -1026,26 +880,20 @@ void test_black_scholes_chain_and_iv() {
             gc.gamma[3] == 0.0 && gc.vega[3] == 0.0 &&
             pp[3] == 0.0 && gp.price[3] == 0.0 && gp.delta[3] == 0.0;
 
-        const double sc_c = black_scholes_price<OptType::Call>(120.0, 100.0, 0.05, 0.02, 0.25, 0.0);
-        const double sc_p = black_scholes_price<OptType::Put>(80.0, 100.0, 0.05, 0.02, 0.25, 0.0);
-        const auto jet_exp = black_scholes_price<OptType::Call>(
-            Jet<Vec4d, 3>::variable<0>(Vec4d::set(120.0, 100.0, 80.0, 110.0)),
-            Jet<Vec4d, 3>::constant(Vec4d::splat(100.0)),
-            Jet<Vec4d, 3>::variable<2>(Vec4d::splat(0.05)),
-            Jet<Vec4d, 3>::constant(Vec4d::splat(0.02)),
-            Jet<Vec4d, 3>::variable<1>(Vec4d::splat(0.25)),
-            Jet<Vec4d, 3>::constant(Vec4d::zero()));
-        alignas(32) double jv[4], jd0[4], jd1[4], jd2[4];
-        jet_exp.val.store_aligned(jv);
-        jet_exp.d[0].store_aligned(jd0);
-        jet_exp.d[1].store_aligned(jd1);
-        jet_exp.d[2].store_aligned(jd2);
+        const double sc_c = black_scholes_price(OptionType::Call, 120.0, 100.0, 0.05, 0.02, 0.25, 0.0);
+        const double sc_p = black_scholes_price(OptionType::Put, 80.0, 100.0, 0.05, 0.02, 0.25, 0.0);
+        const auto jet_itm = black_scholes_price_ad<OptionType::Call>(
+            Jet<double, 3>::variable<0>(120.0), Jet<double, 3>::constant(100.0),
+            Jet<double, 3>::variable<2>(0.05), Jet<double, 3>::constant(0.02),
+            Jet<double, 3>::variable<1>(0.25), Jet<double, 3>::constant(0.0));
+        const auto jet_otm = black_scholes_price_ad<OptionType::Call>(
+            Jet<double, 3>::variable<0>(80.0), Jet<double, 3>::constant(100.0),
+            Jet<double, 3>::variable<2>(0.05), Jet<double, 3>::constant(0.02),
+            Jet<double, 3>::variable<1>(0.25), Jet<double, 3>::constant(0.0));
         const bool jet_exp_ok =
             sc_c == 20.0 && sc_p == 20.0 &&
-            jv[0] == 20.0 && jd0[0] == 1.0 && jd1[0] == 0.0 && jd2[0] == 0.0 &&
-            jv[2] == 0.0 && jd0[2] == 0.0 && jd1[2] == 0.0 && jd2[2] == 0.0 &&
-            std::isfinite(hsum(jet_exp.val)) && std::isfinite(hsum(jet_exp.d[0])) &&
-            std::isfinite(hsum(jet_exp.d[1])) && std::isfinite(hsum(jet_exp.d[2]));
+            jet_itm.val == 20.0 && jet_itm.d[0] == 1.0 && jet_itm.d[1] == 0.0 && jet_itm.d[2] == 0.0 &&
+            jet_otm.val == 0.0 && jet_otm.d[0] == 0.0 && jet_otm.d[1] == 0.0 && jet_otm.d[2] == 0.0;
 
         check::is_true("bs_tau_zero_call_exact", call_exp_ok);
         check::is_true("bs_tau_zero_put_exact", put_exp_ok);
@@ -1059,12 +907,12 @@ void test_black_scholes_chain_and_iv() {
         nan_chain.set(2, 100.0, 100.0, 0.05, 0.01, qnan, 1.0);
         nan_chain.set(3, 100.0, 100.0, 0.05, 0.01, 0.20, qnan);
 
-        AlignedBuffer pnc(4), pnp(4);
+        AlignedBuffer pnc(nan_chain.padded_n), pnp(nan_chain.padded_n);
         ChainGreeksSoA gnc(4), gnp(4);
-        price_chain_avx2<OptType::Call>(nan_chain, pnc);
-        price_chain_avx2<OptType::Put>(nan_chain, pnp);
-        price_and_greeks_chain_avx2<OptType::Call>(nan_chain, gnc);
-        price_and_greeks_chain_avx2<OptType::Put>(nan_chain, gnp);
+        price_chain(OptionType::Call, nan_chain, pnc);
+        price_chain(OptionType::Put, nan_chain, pnp);
+        price_and_greeks_chain(OptionType::Call, nan_chain, gnc);
+        price_and_greeks_chain(OptionType::Put, nan_chain, gnp);
 
         bool bs_nan_ok = true;
         for (std::size_t i = 0; i < 4; ++i) {
@@ -1101,21 +949,16 @@ void test_black_scholes_chain_and_iv() {
             }
         }
 
-        AlignedBuffer call_prices(chain.padded_n);
-        AlignedBuffer put_prices(chain.padded_n);
-        AlignedBuffer call_iv(chain.padded_n);
-        AlignedBuffer put_iv(chain.padded_n);
+        AlignedBuffer call_prices(chain.padded_n), put_prices(chain.padded_n);
+        AlignedBuffer call_iv(chain.padded_n), put_iv(chain.padded_n);
 
-        price_chain_avx2<OptType::Call>(chain, call_prices);
-        price_chain_avx2<OptType::Put>(chain, put_prices);
-        implied_vol_chain_avx2<OptType::Call>(chain, call_prices.data(), call_iv.data());
-        implied_vol_chain_avx2<OptType::Put>(chain, put_prices.data(), put_iv.data());
+        price_chain(OptionType::Call, chain, call_prices);
+        price_chain(OptionType::Put, chain, put_prices);
+        implied_vol_chain(OptionType::Call, chain, call_prices.data(), call_iv.data());
+        implied_vol_chain(OptionType::Put, chain, put_prices.data(), put_iv.data());
 
-        double max_otm_err = 0.0;
-        double max_call_iv_err = 0.0;
-        double max_put_iv_err = 0.0;
-        double max_call_ulp_ratio = 0.0;
-        double max_put_ulp_ratio = 0.0;
+        double max_otm_err = 0.0, max_call_iv_err = 0.0, max_put_iv_err = 0.0;
+        double max_call_ulp_ratio = 0.0, max_put_ulp_ratio = 0.0;
         bool all_finite = true;
         for (std::size_t i = 0; i < N; ++i) {
             if (!std::isfinite(call_iv[i]) || !std::isfinite(put_iv[i])) {
@@ -1135,7 +978,6 @@ void test_black_scholes_chain_and_iv() {
 
             const double ec = std::fabs(call_iv[i] - sig);
             const double ep = std::fabs(put_iv[i] - sig);
-            // Conditioning floor in sigma space is ulp(P) / Vega.
             const double ulp_c = std::nextafter(call_prices[i], std::numeric_limits<double>::infinity()) - call_prices[i];
             const double ulp_p = std::nextafter(put_prices[i], std::numeric_limits<double>::infinity()) - put_prices[i];
             if (vega > 0.0) {
@@ -1180,20 +1022,18 @@ void test_black_scholes_chain_and_iv() {
             const double mag_d1 = 5.05 + 2.90 * rng.next_uniform_open01();
 
             const double log_sk_c = (-mag_d1) * sigma * sqrt_t - (r - q + 0.5 * sigma * sigma) * tau;
-            const double K_c = S * std::exp(-log_sk_c);
-            chain_call.set(i, S, K_c, r, q, sigma, tau);
+            chain_call.set(i, S, S * std::exp(-log_sk_c), r, q, sigma, tau);
 
             const double log_sk_p = (+mag_d1) * sigma * sqrt_t - (r - q + 0.5 * sigma * sigma) * tau;
-            const double K_p = S * std::exp(-log_sk_p);
-            chain_put.set(i, S, K_p, r, q, sigma, tau);
+            chain_put.set(i, S, S * std::exp(-log_sk_p), r, q, sigma, tau);
         }
 
         AlignedBuffer pc(chain_call.padded_n), pp(chain_put.padded_n);
         AlignedBuffer ivc(chain_call.padded_n), ivp(chain_put.padded_n);
-        price_chain_avx2<OptType::Call>(chain_call, pc);
-        price_chain_avx2<OptType::Put>(chain_put, pp);
-        implied_vol_chain_avx2<OptType::Call>(chain_call, pc.data(), ivc.data());
-        implied_vol_chain_avx2<OptType::Put>(chain_put, pp.data(), ivp.data());
+        price_chain(OptionType::Call, chain_call, pc);
+        price_chain(OptionType::Put, chain_put, pp);
+        implied_vol_chain(OptionType::Call, chain_call, pc.data(), ivc.data());
+        implied_vol_chain(OptionType::Put, chain_put, pp.data(), ivp.data());
 
         double max_rel_price_err = 0.0;
         bool all_finite = true;
@@ -1202,12 +1042,12 @@ void test_black_scholes_chain_and_iv() {
                 all_finite = false;
                 continue;
             }
-            const double rc = black_scholes_price<OptType::Call>(
-                chain_call.spot[i], chain_call.strike[i], chain_call.rate[i],
-                chain_call.div_yield[i], ivc[i], chain_call.tau[i]);
-            const double rp = black_scholes_price<OptType::Put>(
-                chain_put.spot[i], chain_put.strike[i], chain_put.rate[i],
-                chain_put.div_yield[i], ivp[i], chain_put.tau[i]);
+            const double rc = black_scholes_price(
+                OptionType::Call, chain_call.spot[i], chain_call.strike[i],
+                chain_call.rate[i], chain_call.div_yield[i], ivc[i], chain_call.tau[i]);
+            const double rp = black_scholes_price(
+                OptionType::Put, chain_put.spot[i], chain_put.strike[i],
+                chain_put.rate[i], chain_put.div_yield[i], ivp[i], chain_put.tau[i]);
             max_rel_price_err = std::max(max_rel_price_err, std::fabs(rc - pc[i]) / chain_call.spot[i]);
             max_rel_price_err = std::max(max_rel_price_err, std::fabs(rp - pp[i]) / chain_put.spot[i]);
         }
@@ -1224,9 +1064,9 @@ void test_black_scholes_chain_and_iv() {
         ext.set(2, 100.0, 100.0, 0.02, 0.02, 5.0e-4, 1.00);
         ext.set(3, 100.0, 100.0, 0.00, 0.00, 5.0e-7, 1.00);
 
-        AlignedBuffer p_ext(4), iv_ext(4);
-        price_chain_avx2<OptType::Call>(ext, p_ext);
-        implied_vol_chain_avx2<OptType::Call>(ext, p_ext.data(), iv_ext.data());
+        AlignedBuffer p_ext(ext.padded_n), iv_ext(ext.padded_n);
+        price_chain(OptionType::Call, ext, p_ext);
+        implied_vol_chain(OptionType::Call, ext, p_ext.data(), iv_ext.data());
         bool ext_ok = true;
         for (std::size_t k = 0; k < 4; ++k) {
             const double rel_err = std::fabs(iv_ext[k] - ext.vol[k]) / std::max(1.0, ext.vol[k]);
@@ -1242,7 +1082,7 @@ void test_black_scholes_chain_and_iv() {
         }
         bad.tau[7] = 0.0;
 
-        const double valid_call_p = black_scholes_price<OptType::Call>(100.0, 95.0, 0.05, 0.01, 0.30, 1.0);
+        const double valid_call_p = black_scholes_price(OptionType::Call, 100.0, 95.0, 0.05, 0.01, 0.30, 1.0);
         const double disc_r = std::exp(-0.05);
         const double disc_q = std::exp(-0.01);
         const double intrinsic_c = 100.0 * disc_q - 95.0 * disc_r;
@@ -1250,7 +1090,7 @@ void test_black_scholes_chain_and_iv() {
         const double qnan = std::numeric_limits<double>::quiet_NaN();
         const double pinf = std::numeric_limits<double>::infinity();
 
-        alignas(32) double mkt_bad[8] = {
+        alignas(64) double mkt_bad[8] = {
             valid_call_p,
             intrinsic_c,
             intrinsic_c - 1.0,
@@ -1260,8 +1100,8 @@ void test_black_scholes_chain_and_iv() {
             valid_call_p,
             pinf,
         };
-        alignas(32) double iv_bad[8];
-        implied_vol_chain_avx2<OptType::Call>(bad, mkt_bad, iv_bad);
+        alignas(64) double iv_bad[8]{};
+        implied_vol_chain(OptionType::Call, bad, mkt_bad, iv_bad);
 
         const bool oob_ok =
             std::isfinite(iv_bad[0]) && std::fabs(iv_bad[0] - 0.30) < 1e-11 &&
@@ -1274,73 +1114,27 @@ void test_black_scholes_chain_and_iv() {
         const double put_lo = std::max(105.0 * disc_r - 100.0 * disc_q, 0.0);
         const double put_hi = 105.0 * disc_r;
         const bool put_oob_ok =
-            std::isnan(black_scholes_implied_vol<OptType::Put>(100.0, 105.0, 0.05, 0.01, 1.0, put_lo)) &&
-            std::isnan(black_scholes_implied_vol<OptType::Put>(100.0, 105.0, 0.05, 0.01, 1.0, put_hi)) &&
-            std::isnan(black_scholes_implied_vol<OptType::Put>(100.0, 105.0, 0.05, 0.01, 1.0, -0.5));
+            std::isnan(black_scholes_implied_vol(OptionType::Put, 100.0, 105.0, 0.05, 0.01, 1.0, put_lo)) &&
+            std::isnan(black_scholes_implied_vol(OptionType::Put, 100.0, 105.0, 0.05, 0.01, 1.0, put_hi)) &&
+            std::isnan(black_scholes_implied_vol(OptionType::Put, 100.0, 105.0, 0.05, 0.01, 1.0, -0.5));
         check::is_true("iv_put_oob_nan", put_oob_ok);
     }
 }
 
-static_assert(ProcessPolicy<GBMProcess>);
-static_assert(ProcessPolicy<HestonProcess>);
-static_assert(PayoffPolicy<EuropeanPayoff<OptionType::Call>>);
-static_assert(PayoffPolicy<EuropeanPayoff<OptionType::Put>>);
-static_assert(PayoffPolicy<GeometricAsianPayoff<OptionType::Call>>);
-static_assert(PayoffPolicy<ArithmeticAsianPayoff<OptionType::Put>>);
-static_assert(PayoffPolicy<BarrierPayoff<OptionType::Call, BarrierType::UpOut>>);
-static_assert(PayoffPolicy<LookbackPayoff<OptionType::Call, LookbackStyle::FixedStrike>>);
-static_assert(PayoffPolicy<LookbackPayoff<OptionType::Put, LookbackStyle::FloatingStrike>>);
-
-template <typename Eng>
-concept HasGbm5Greeks = requires(Eng& e, const SimConfig& cfg) {
-    e.price_with_greeks(cfg);
-};
-
-template <typename Eng>
-concept HasBarrierGreeks = requires(Eng& e, const SimConfig& cfg) {
-    e.price_with_barrier_greeks(cfg);
-};
-
-template <typename Eng>
-concept HasHestonGreeks = requires(Eng& e, const SimConfig& cfg) {
-    e.price_with_heston_greeks(cfg);
-};
-
-static_assert(HasGbm5Greeks<MonteCarloEngine<GBMProcess, EuropeanPayoff<OptionType::Call>>>);
-static_assert(HasGbm5Greeks<MonteCarloEngine<GBMProcess, GeometricAsianPayoff<OptionType::Call>>>);
-static_assert(HasGbm5Greeks<MonteCarloEngine<GBMProcess, ArithmeticAsianPayoff<OptionType::Call>>>);
-static_assert(HasGbm5Greeks<MonteCarloEngine<GBMProcess, LookbackPayoff<OptionType::Call, LookbackStyle::FixedStrike>>>);
-static_assert(HasGbm5Greeks<MonteCarloEngine<GBMProcess, LookbackPayoff<OptionType::Call, LookbackStyle::FloatingStrike>>>);
-static_assert(!HasGbm5Greeks<MonteCarloEngine<GBMProcess, BarrierPayoff<OptionType::Call, BarrierType::UpOut>>>);
-static_assert(!HasGbm5Greeks<MonteCarloEngine<GBMProcess, MockCustomSmoothPayoff>>);
-static_assert(!HasGbm5Greeks<MonteCarloEngine<HestonProcess, EuropeanPayoff<OptionType::Call>>>);
-
-static_assert(HasBarrierGreeks<MonteCarloEngine<GBMProcess, BarrierPayoff<OptionType::Call, BarrierType::UpOut>>>);
-static_assert(!HasBarrierGreeks<MonteCarloEngine<GBMProcess, EuropeanPayoff<OptionType::Call>>>);
-static_assert(!HasBarrierGreeks<MonteCarloEngine<HestonProcess, BarrierPayoff<OptionType::Call, BarrierType::UpOut>>>);
-
-static_assert(HasHestonGreeks<MonteCarloEngine<HestonProcess, EuropeanPayoff<OptionType::Call>>>);
-static_assert(HasHestonGreeks<MonteCarloEngine<HestonProcess, GeometricAsianPayoff<OptionType::Call>>>);
-static_assert(HasHestonGreeks<MonteCarloEngine<HestonProcess, ArithmeticAsianPayoff<OptionType::Put>>>);
-static_assert(HasHestonGreeks<MonteCarloEngine<HestonProcess, LookbackPayoff<OptionType::Call, LookbackStyle::FloatingStrike>>>);
-static_assert(!HasHestonGreeks<MonteCarloEngine<HestonProcess, BarrierPayoff<OptionType::Call, BarrierType::DownOut>>>);
-static_assert(!HasHestonGreeks<MonteCarloEngine<GBMProcess, EuropeanPayoff<OptionType::Call>>>);
-
 // Discrete Kemna-Vorst Geometric Asian closed form (monitored at t_1..t_m).
-template <OptionType Type>
-double kemna_vorst_discrete(double s0, double K, double r, double q,
+double kemna_vorst_discrete(OptionType type, double s0, double K, double r, double q,
                             double sigma, double T, std::size_t m) noexcept {
     const double dm = static_cast<double>(m);
     const double sigma_g = sigma * std::sqrt(((dm + 1.0) * (2.0 * dm + 1.0)) / (6.0 * dm * dm));
     const double mu_g = (r - q - 0.5 * sigma * sigma) * ((dm + 1.0) / (2.0 * dm))
                       + 0.5 * sigma_g * sigma_g;
     const double q_g = r - mu_g;
-    return black_scholes_price<Type>(s0, K, r, q_g, sigma_g, T);
+    return black_scholes_price(type, s0, K, r, q_g, sigma_g, T);
 }
 
 // Reiner-Rubinstein (1991) continuous Barrier closed form (zero rebate).
-template <OptionType Type, BarrierType BType>
-double reiner_rubinstein_continuous(double S, double K, double H,
+double reiner_rubinstein_continuous(OptionType type, BarrierType btype,
+                                    double S, double K, double H,
                                     double r, double q, double sigma, double T) noexcept {
     const double b = r - q;
     const double sig_sqrt_t = sigma * std::sqrt(T);
@@ -1372,42 +1166,41 @@ double reiner_rubinstein_continuous(double S, double K, double H,
              - phi * K * disc_r * hs_2mu  * norm_cdf(eta * y2 - eta * sig_sqrt_t);
     };
 
+    const bool is_down = (btype == BarrierType::DownIn || btype == BarrierType::DownOut);
     double knock_in = 0.0;
-    if constexpr (Type == OptionType::Call && (BType == BarrierType::DownIn || BType == BarrierType::DownOut)) {
+    if (type == OptionType::Call && is_down) {
         knock_in = (K > H) ? C(+1.0, +1.0) : (A(+1.0) - B(+1.0) + D(+1.0, +1.0));
-    } else if constexpr (Type == OptionType::Call && (BType == BarrierType::UpIn || BType == BarrierType::UpOut)) {
+    } else if (type == OptionType::Call && !is_down) {
         knock_in = (K > H) ? A(+1.0) : (B(+1.0) - C(+1.0, -1.0) + D(+1.0, -1.0));
-    } else if constexpr (Type == OptionType::Put && (BType == BarrierType::DownIn || BType == BarrierType::DownOut)) {
+    } else if (type == OptionType::Put && is_down) {
         knock_in = (K > H) ? (B(-1.0) - C(-1.0, +1.0) + D(-1.0, +1.0)) : A(-1.0);
     } else {
         knock_in = (K > H) ? (A(-1.0) - B(-1.0) + D(-1.0, -1.0)) : C(-1.0, -1.0);
     }
 
-    if constexpr (BType == BarrierType::UpIn || BType == BarrierType::DownIn) {
+    if (btype == BarrierType::UpIn || btype == BarrierType::DownIn) {
         return knock_in;
-    } else {
-        return black_scholes_price<Type>(S, K, r, q, sigma, T) - knock_in;
     }
+    return black_scholes_price(type, S, K, r, q, sigma, T) - knock_in;
 }
 
 // Broadie-Glasserman-Kou (1997) continuity shift for discrete barriers.
-template <OptionType Type, BarrierType BType>
-double reiner_rubinstein_bgk(double S, double K, double H,
+double reiner_rubinstein_bgk(OptionType type, BarrierType btype,
+                             double S, double K, double H,
                              double r, double q, double sigma, double T,
                              std::size_t m) noexcept {
     constexpr double kBetaBGK = 0.5825971579390107; // -zeta(1/2) / sqrt(2*pi)
     const double dt = T / static_cast<double>(m);
     const double shift = kBetaBGK * sigma * std::sqrt(dt);
-    const double h_adj = (BType == BarrierType::UpOut || BType == BarrierType::UpIn)
+    const double h_adj = (btype == BarrierType::UpOut || btype == BarrierType::UpIn)
         ? (H * std::exp(shift))
         : (H * std::exp(-shift));
-    return reiner_rubinstein_continuous<Type, BType>(S, K, h_adj, r, q, sigma, T);
+    return reiner_rubinstein_continuous(type, btype, S, K, h_adj, r, q, sigma, T);
 }
 
-// Goldman-Sosin-Gatto (1979) / Conze-Viswanathan (1991) Lookback closed forms
-// (r != q; M_0 = m_0 = S_0; FixedStrike Call K >= S0, Put K <= S0).
-template <OptionType Type, LookbackStyle Style>
-double lookback_continuous(double S, double K, double r, double q, double sigma, double T) noexcept {
+// Goldman-Sosin-Gatto (1979) / Conze-Viswanathan (1991) Lookback closed forms.
+double lookback_continuous(OptionType type, LookbackStyle style,
+                           double S, double K, double r, double q, double sigma, double T) noexcept {
     const double b = r - q;
     const double sqrt_t = std::sqrt(T);
     const double sig_sqrt_t = sigma * sqrt_t;
@@ -1415,60 +1208,58 @@ double lookback_continuous(double S, double K, double r, double q, double sigma,
     const double disc_q = std::exp(-q * T);
     const double coef = (sigma * sigma) / (2.0 * b);
 
-    if constexpr (Style == LookbackStyle::FloatingStrike) {
+    if (style == LookbackStyle::FloatingStrike) {
         const double a1 = (b + 0.5 * sigma * sigma) * T / sig_sqrt_t;
         const double a2 = a1 - sig_sqrt_t;
         const double a3 = a1 - (2.0 * b / sigma) * sqrt_t;
-        if constexpr (Type == OptionType::Call) {
+        if (type == OptionType::Call) {
             return S * disc_q * norm_cdf(a1) - S * disc_r * norm_cdf(a2)
                  + S * coef * (disc_r * norm_cdf(-a3) - disc_q * norm_cdf(-a1));
-        } else {
-            return S * disc_r * norm_cdf(-a2) - S * disc_q * norm_cdf(-a1)
-                 + S * coef * (disc_q * norm_cdf(a1) - disc_r * norm_cdf(a3));
         }
-    } else {
-        const double d1 = (std::log(S / K) + (b + 0.5 * sigma * sigma) * T) / sig_sqrt_t;
-        const double d2 = d1 - sig_sqrt_t;
-        const double pow_sk = std::pow(S / K, -2.0 * b / (sigma * sigma));
-        if constexpr (Type == OptionType::Call) {
-            return S * disc_q * norm_cdf(d1) - K * disc_r * norm_cdf(d2)
-                 + S * disc_r * coef * (-pow_sk * norm_cdf(d1 - (2.0 * b / sigma) * sqrt_t)
-                                        + std::exp(b * T) * norm_cdf(d1));
-        } else {
-            return K * disc_r * norm_cdf(-d2) - S * disc_q * norm_cdf(-d1)
-                 + S * disc_r * coef * (pow_sk * norm_cdf(-d1 + (2.0 * b / sigma) * sqrt_t)
-                                        - std::exp(b * T) * norm_cdf(-d1));
-        }
+        return S * disc_r * norm_cdf(-a2) - S * disc_q * norm_cdf(-a1)
+             + S * coef * (disc_q * norm_cdf(a1) - disc_r * norm_cdf(a3));
     }
+
+    const double d1 = (std::log(S / K) + (b + 0.5 * sigma * sigma) * T) / sig_sqrt_t;
+    const double d2 = d1 - sig_sqrt_t;
+    const double pow_sk = std::pow(S / K, -2.0 * b / (sigma * sigma));
+    if (type == OptionType::Call) {
+        return S * disc_q * norm_cdf(d1) - K * disc_r * norm_cdf(d2)
+             + S * disc_r * coef * (-pow_sk * norm_cdf(d1 - (2.0 * b / sigma) * sqrt_t)
+                                    + std::exp(b * T) * norm_cdf(d1));
+    }
+    return K * disc_r * norm_cdf(-d2) - S * disc_q * norm_cdf(-d1)
+         + S * disc_r * coef * (pow_sk * norm_cdf(-d1 + (2.0 * b / sigma) * sqrt_t)
+                                - std::exp(b * T) * norm_cdf(-d1));
 }
 
 // Broadie-Glasserman-Kou (1999) continuity shift for discrete lookbacks.
-template <OptionType Type, LookbackStyle Style>
-double lookback_bgk(double S, double K, double r, double q, double sigma, double T,
+double lookback_bgk(OptionType type, LookbackStyle style,
+                    double S, double K, double r, double q, double sigma, double T,
                     std::size_t m) noexcept {
     constexpr double kBetaBGK = 0.5825971579390107;
     const double shift = kBetaBGK * sigma * std::sqrt(T / static_cast<double>(m));
     const double disc_q = std::exp(-q * T);
-    if constexpr (Style == LookbackStyle::FloatingStrike && Type == OptionType::Call) {
-        const double c_cont = lookback_continuous<Type, Style>(S, K, r, q, sigma, T);
+    if (style == LookbackStyle::FloatingStrike && type == OptionType::Call) {
+        const double c_cont = lookback_continuous(type, style, S, K, r, q, sigma, T);
         const double ep = std::exp(shift);
         return ep * c_cont - (ep - 1.0) * S * disc_q;
-    } else if constexpr (Style == LookbackStyle::FloatingStrike && Type == OptionType::Put) {
-        const double p_cont = lookback_continuous<Type, Style>(S, K, r, q, sigma, T);
+    }
+    if (style == LookbackStyle::FloatingStrike && type == OptionType::Put) {
+        const double p_cont = lookback_continuous(type, style, S, K, r, q, sigma, T);
         const double em = std::exp(-shift);
         return em * p_cont - (1.0 - em) * S * disc_q;
-    } else if constexpr (Style == LookbackStyle::FixedStrike && Type == OptionType::Call) {
-        const double ep = std::exp(shift);
-        return std::exp(-shift) * lookback_continuous<Type, Style>(S, K * ep, r, q, sigma, T);
-    } else {
-        const double em = std::exp(-shift);
-        return std::exp(shift) * lookback_continuous<Type, Style>(S, K * em, r, q, sigma, T);
     }
+    if (style == LookbackStyle::FixedStrike && type == OptionType::Call) {
+        const double ep = std::exp(shift);
+        return std::exp(-shift) * lookback_continuous(type, style, S, K * ep, r, q, sigma, T);
+    }
+    const double em = std::exp(-shift);
+    return std::exp(shift) * lookback_continuous(type, style, S, K * em, r, q, sigma, T);
 }
 
 // Fang-Oosterlee (2008) COS Heston pricer with Albrecher et al. (2007) CF.
-template <OptionType Type>
-double heston_cos_price(const HestonParams& p, double K,
+double heston_cos_price(OptionType type, const HestonParams& p, double K,
                         std::size_t n_cos = 128, double L = 10.0) noexcept {
     using cpx = std::complex<double>;
     const double x = std::log(p.s0 / K);
@@ -1480,7 +1271,6 @@ double heston_cos_price(const HestonParams& p, double K,
     const double v0 = p.v0;
     const double ekT = std::exp(-k * T);
 
-    // Cumulants of Y_T = ln(S_T / S_0) (Fang & Oosterlee 2008, Table 11).
     const double c1 = (p.r - p.q) * T
                     + (1.0 - ekT) * (th - v0) / (2.0 * k)
                     - 0.5 * th * T;
@@ -1511,7 +1301,6 @@ double heston_cos_price(const HestonParams& p, double K,
         return std::exp(C + D * v0);
     };
 
-    // Price Put on [a, 0] so exp(y) <= 1 avoids overflow; recover Call via put-call parity.
     double sum = 0.0;
     for (std::size_t n = 0; n < n_cos; ++n) {
         const double dn = static_cast<double>(n);
@@ -1521,17 +1310,14 @@ double heston_cos_price(const HestonParams& p, double K,
 
         const double cos_hi = std::cos(omega * (c_hi - a));
         const double sin_hi = std::sin(omega * (c_hi - a));
-        const double cos_lo = 1.0;
-        const double sin_lo = 0.0;
-        const double exp_hi = 1.0;
         const double exp_lo = std::exp(c_lo);
 
         const double chi = (1.0 / (1.0 + omega * omega)) * (
-            cos_hi * exp_hi - cos_lo * exp_lo + omega * (sin_hi * exp_hi - sin_lo * exp_lo)
+            cos_hi - exp_lo + omega * sin_hi
         );
         const double psi = (n == 0)
             ? (c_hi - c_lo)
-            : ((sin_hi - sin_lo) / omega);
+            : (sin_hi / omega);
         const double u_put = (2.0 / bma) * (-chi + psi);
 
         const cpx phi = cf_heston(omega) * std::exp(cpx(0.0, omega * (x - a)));
@@ -1540,15 +1326,14 @@ double heston_cos_price(const HestonParams& p, double K,
     }
 
     const double put_price = K * std::exp(-p.r * T) * sum;
-    if constexpr (Type == OptionType::Put) {
+    if (type == OptionType::Put) {
         return put_price;
-    } else {
-        return put_price + p.s0 * std::exp(-p.q * T) - K * std::exp(-p.r * T);
     }
+    return put_price + p.s0 * std::exp(-p.q * T) - K * std::exp(-p.r * T);
 }
 
 void test_stats_and_european() {
-    std::printf("\n== Chunk Stats, European GBM MC & 5-Greek Parity ==\n");
+    std::printf("\n== Chunk Stats, Partial-Chunk Tails, European GBM MC & 5-Greek Parity ==\n");
 
     {
         auto verify_vs_welford = [](const char* label, const std::vector<double>& samples,
@@ -1568,15 +1353,12 @@ void test_stats_and_european() {
                 const std::size_t end = std::min(samples.size(), start + chunk_size);
                 ChunkAccum ca;
                 std::size_t i = start;
-                while (i + 4 <= end) {
-                    ca.add_vec(Vec4d::load_unaligned(samples.data() + i));
-                    i += 4;
+                while (i + kStrip <= end) {
+                    ca.add_full_strip(samples.data() + i);
+                    i += kStrip;
                 }
                 if (i < end) {
-                    alignas(32) double tmp[4] = {0.0, 0.0, 0.0, 0.0};
-                    const std::size_t rem = end - i;
-                    for (std::size_t k = 0; k < rem; ++k) tmp[k] = samples[i + k];
-                    ca.add_partial(Vec4d::load_aligned(tmp), rem);
+                    ca.add_partial(samples.data() + i, end - i);
                 }
                 chunks.push_back(ca.finalize());
             }
@@ -1593,11 +1375,10 @@ void test_stats_and_european() {
         for (std::size_t i = 0; i < normal_s.size(); ++i) {
             const double u = rng.next_uniform_open01() - 0.5;
             normal_s[i] = 10.0 + 3.5 * u;
-            // mean^2 / var ~ 1.2e9 stresses catastrophic cancellation in unshifted variance.
             cancel_s[i] = 10'000.0 + 1.0 * u;
         }
         verify_vs_welford("chan_normal_vs_welford", normal_s, 1024);
-        verify_vs_welford("chan_deep_itm_cancel", cancel_s, 1024);
+        verify_vs_welford("chan_cancel_vs_welford", cancel_s, 777);
 
         ChunkAccum nan_ca;
         nan_ca.add_scalar(1.0);
@@ -1610,56 +1391,87 @@ void test_stats_and_european() {
     }
 
     {
-        const auto mp = MarketParams::create(100.0, 0.05, 0.20, 1.0, 0.0);
-        const auto payoff = EuropeanPayoff<OptionType::Call>::create(100.0);
-        const double bs_ref = black_scholes_price<OptionType::Call>(100.0, 100.0, 0.05, 0.0, 0.20, 1.0);
-
-        MonteCarloEngine<GBMProcess, EuropeanPayoff<OptionType::Call>, StandardSampling>
-            eng_std(GBMProcess(*mp), *payoff);
-        MonteCarloEngine<GBMProcess, EuropeanPayoff<OptionType::Call>, AntitheticSampling>
-            eng_anti(GBMProcess(*mp), *payoff);
+        const auto mp = *MarketParams::create(100.0, 0.05, 0.20, 1.0, 0.0);
+        const auto hp = *HestonParams::create(100.0, 0.05, 0.04, 2.0, 0.04, 0.30, -0.5, 1.0, 0.0);
+        const auto euro = *EuropeanSpec::create(OptionType::Call, 100.0);
+        const auto bar = *BarrierSpec::create(OptionType::Call, BarrierType::UpOut, 100.0, 125.0, 100.0);
+        const double bs_ref = black_scholes_price(OptionType::Call, 100.0, 100.0, 0.05, 0.0, 0.20, 1.0);
 
         SimConfig bad_paths{};
         bad_paths.paths = 1;
         check::is_true("mc_std_rejects_paths_1",
-            !eng_std.price(bad_paths).has_value() &&
-            eng_std.price(bad_paths).error() == ValidationError::InvalidPaths);
+            price_gbm(mp, euro, bad_paths).error() == ValidationError::InvalidPaths);
         bad_paths.paths = 3;
+        bad_paths.sampling = SamplingMode::Antithetic;
         check::is_true("mc_anti_rejects_paths_3",
-            !eng_anti.price(bad_paths).has_value() &&
-            eng_anti.price(bad_paths).error() == ValidationError::InvalidPaths);
+            price_gbm(mp, euro, bad_paths).error() == ValidationError::InvalidPaths);
+
         SimConfig bad_steps{};
         bad_steps.paths = 100;
         bad_steps.steps = 0;
         bad_steps.force_multi_step = true;
         check::is_true("mc_rejects_zero_steps",
-            !eng_std.price(bad_steps).has_value() &&
-            eng_std.price(bad_steps).error() == ValidationError::InvalidSteps);
+            price_gbm(mp, euro, bad_steps).error() == ValidationError::InvalidSteps);
 
-        bool partial_ok = true;
-        for (std::size_t n : {std::size_t{17}, std::size_t{1000}, std::size_t{4095},
-                              std::size_t{4097}, std::size_t{20000}}) {
-            SimConfig cfg{};
-            cfg.paths = n;
-            cfg.seed = 101;
-            const auto rs = eng_std.price(cfg);
-            const auto ra = eng_anti.price(cfg);
-            if (!rs.has_value() || rs->paths != n || !std::isfinite(rs->price) ||
-                !std::isfinite(rs->std_error) || rs->std_error <= 0.0) {
-                partial_ok = false;
+        // Explicit non-multiple-of-128 partial-chunk tests across standard & antithetic,
+        // GBM (1-step & multi-step) & Heston, price & Greeks.
+        bool partial_price_ok = true;
+        bool partial_greeks_ok = true;
+        for (std::size_t n : {std::size_t{2}, std::size_t{7}, std::size_t{13},
+                              std::size_t{131}, std::size_t{4099}}) {
+            SimConfig cfg_s{.paths = n, .steps = 8, .seed = 101, .threads = 1,
+                            .sampling = SamplingMode::Standard, .force_multi_step = false};
+            SimConfig cfg_sm = cfg_s;
+            cfg_sm.force_multi_step = true;
+
+            const auto r_g1 = price_gbm(mp, euro, cfg_s);
+            const auto r_gm = price_gbm(mp, euro, cfg_sm);
+            const auto r_h  = price_heston(hp, euro, cfg_s);
+            const auto g_g1 = price_gbm_greeks(mp, euro, cfg_s);
+            const auto g_gm = price_gbm_greeks(mp, euro, cfg_sm);
+            const auto g_b  = price_barrier_greeks(mp, bar, cfg_s);
+            const auto g_h  = price_heston_greeks(hp, euro, cfg_s);
+
+            if (!r_g1.has_value() || r_g1->paths != n || !std::isfinite(r_g1->price) || !std::isfinite(r_g1->std_error)) partial_price_ok = false;
+            if (!r_gm.has_value() || r_gm->paths != n || !std::isfinite(r_gm->price) || !std::isfinite(r_gm->std_error)) partial_price_ok = false;
+            if (!r_h.has_value()  || r_h->paths  != n || !std::isfinite(r_h->price)  || !std::isfinite(r_h->std_error))  partial_price_ok = false;
+            if (!g_g1.has_value() || g_g1->paths != n || !std::isfinite(g_g1->delta.value)) partial_greeks_ok = false;
+            if (!g_gm.has_value() || g_gm->paths != n || !std::isfinite(g_gm->gamma.value)) partial_greeks_ok = false;
+            if (!g_b.has_value()  || g_b->paths  != n || !std::isfinite(g_b->delta.value))  partial_greeks_ok = false;
+            if (!g_h.has_value()  || g_h->paths  != n || !std::isfinite(g_h->d_v0.value))   partial_greeks_ok = false;
+
+            if (n >= 4099) {
+                if (std::fabs((r_g1->price - bs_ref) / r_g1->std_error) > 4.0) partial_price_ok = false;
             }
-            if (!ra.has_value() || ra->paths != 2 * (n / 2) || !std::isfinite(ra->price) ||
-                !std::isfinite(ra->std_error) || ra->std_error <= 0.0) {
-                partial_ok = false;
-            }
-            if (n >= 4095) {
-                if (std::fabs((rs->price - bs_ref) / rs->std_error) > 4.0 ||
-                    std::fabs((ra->price - bs_ref) / ra->std_error) > 4.0) {
-                    partial_ok = false;
+
+            if (n >= 4) {
+                const std::size_t expected_anti = 2 * (n / 2);
+                SimConfig cfg_a = cfg_s;
+                cfg_a.sampling = SamplingMode::Antithetic;
+                SimConfig cfg_am = cfg_a;
+                cfg_am.force_multi_step = true;
+
+                const auto ra_g1 = price_gbm(mp, euro, cfg_a);
+                const auto ra_gm = price_gbm(mp, euro, cfg_am);
+                const auto ra_h  = price_heston(hp, euro, cfg_a);
+                const auto ga_g1 = price_gbm_greeks(mp, euro, cfg_a);
+                const auto ga_b  = price_barrier_greeks(mp, bar, cfg_a);
+                const auto ga_h  = price_heston_greeks(hp, euro, cfg_a);
+
+                if (!ra_g1.has_value() || ra_g1->paths != expected_anti || !std::isfinite(ra_g1->price)) partial_price_ok = false;
+                if (!ra_gm.has_value() || ra_gm->paths != expected_anti || !std::isfinite(ra_gm->price)) partial_price_ok = false;
+                if (!ra_h.has_value()  || ra_h->paths  != expected_anti || !std::isfinite(ra_h->price))  partial_price_ok = false;
+                if (!ga_g1.has_value() || ga_g1->paths != expected_anti || !std::isfinite(ga_g1->gamma.value)) partial_greeks_ok = false;
+                if (!ga_b.has_value()  || ga_b->paths  != expected_anti || !std::isfinite(ga_b->delta.value))  partial_greeks_ok = false;
+                if (!ga_h.has_value()  || ga_h->paths  != expected_anti || !std::isfinite(ga_h->d_v0.value))   partial_greeks_ok = false;
+
+                if (n >= 4099) {
+                    if (std::fabs((ra_g1->price - bs_ref) / ra_g1->std_error) > 4.0) partial_price_ok = false;
                 }
             }
         }
-        check::is_true("partial_last_chunk_exact", partial_ok);
+        check::is_true("partial_chunk_non_mult_128_price", partial_price_ok);
+        check::is_true("partial_chunk_non_mult_128_greeks", partial_greeks_ok);
     }
 
     {
@@ -1669,54 +1481,48 @@ void test_stats_and_european() {
 #else
         const std::size_t n_multi = 100'000;
 #endif
-        const auto mp_q = MarketParams::create(100.0, 0.05, 0.25, 1.0, 0.03);
-        const auto mp_neg_r = MarketParams::create(100.0, -0.02, 0.20, 1.5, 0.01);
+        const auto mp_q = *MarketParams::create(100.0, 0.05, 0.25, 1.0, 0.03);
+        const auto mp_neg_r = *MarketParams::create(100.0, -0.02, 0.20, 1.5, 0.01);
 
-        const double ref_c_q = black_scholes_price<OptionType::Call>(100.0, 105.0, 0.05, 0.03, 0.25, 1.0);
-        const double ref_p_q = black_scholes_price<OptionType::Put>(100.0, 105.0, 0.05, 0.03, 0.25, 1.0);
-        const double ref_c_nr = black_scholes_price<OptionType::Call>(100.0, 95.0, -0.02, 0.01, 0.20, 1.5);
-        const double ref_p_nr = black_scholes_price<OptionType::Put>(100.0, 95.0, -0.02, 0.01, 0.20, 1.5);
+        const double ref_c_q  = black_scholes_price(OptionType::Call, 100.0, 105.0, 0.05, 0.03, 0.25, 1.0);
+        const double ref_p_q  = black_scholes_price(OptionType::Put,  100.0, 105.0, 0.05, 0.03, 0.25, 1.0);
+        const double ref_c_nr = black_scholes_price(OptionType::Call, 100.0, 95.0, -0.02, 0.01, 0.20, 1.5);
+        const double ref_p_nr = black_scholes_price(OptionType::Put,  100.0, 95.0, -0.02, 0.01, 0.20, 1.5);
 
-        SimConfig cfg1{.paths = n_1step, .steps = 1, .seed = 42, .threads = 1, .force_multi_step = false};
-        SimConfig cfgm{.paths = n_multi, .steps = 64, .seed = 43, .threads = 1, .force_multi_step = true};
+        SimConfig cfg1_s{.paths = n_1step, .steps = 1, .seed = 42, .threads = 1, .sampling = SamplingMode::Standard};
+        SimConfig cfg1_a = cfg1_s; cfg1_a.sampling = SamplingMode::Antithetic;
+        SimConfig cfgm_a{.paths = n_multi, .steps = 64, .seed = 43, .threads = 1,
+                         .sampling = SamplingMode::Antithetic, .force_multi_step = true};
 
-        MonteCarloEngine<GBMProcess, EuropeanPayoff<OptionType::Call>, StandardSampling>
-            ec_std(GBMProcess(*mp_q), EuropeanPayoff<OptionType::Call>(105.0));
-        MonteCarloEngine<GBMProcess, EuropeanPayoff<OptionType::Call>, AntitheticSampling>
-            ec_anti(GBMProcess(*mp_q), EuropeanPayoff<OptionType::Call>(105.0));
-        MonteCarloEngine<GBMProcess, EuropeanPayoff<OptionType::Put>, AntitheticSampling>
-            ep_anti(GBMProcess(*mp_q), EuropeanPayoff<OptionType::Put>(105.0));
+        const auto call105 = *EuropeanSpec::create(OptionType::Call, 105.0);
+        const auto put105  = *EuropeanSpec::create(OptionType::Put,  105.0);
+        const auto call95  = *EuropeanSpec::create(OptionType::Call, 95.0);
+        const auto put95   = *EuropeanSpec::create(OptionType::Put,  95.0);
 
-        const auto rc_std = ec_std.price(cfg1);
-        const auto rc_anti = ec_anti.price(cfg1);
-        const auto rp_anti = ep_anti.price(cfg1);
-        const auto rc_multi = ec_anti.price(cfgm);
+        const auto rc_std   = price_gbm(mp_q, call105, cfg1_s);
+        const auto rc_anti  = price_gbm(mp_q, call105, cfg1_a);
+        const auto rp_anti  = price_gbm(mp_q, put105,  cfg1_a);
+        const auto rc_multi = price_gbm(mp_q, call105, cfgm_a);
 
         check::within_se("euro_call_q_1step_std", rc_std->price, rc_std->std_error, ref_c_q, 4.0);
         check::within_se("euro_call_q_1step_anti", rc_anti->price, rc_anti->std_error, ref_c_q, 4.0);
         check::within_se("euro_put_q_1step_anti", rp_anti->price, rp_anti->std_error, ref_p_q, 4.0);
         check::within_se("euro_call_q_multistep", rc_multi->price, rc_multi->std_error, ref_c_q, 4.0);
 
-        MonteCarloEngine<GBMProcess, EuropeanPayoff<OptionType::Call>, AntitheticSampling>
-            ec_nr(GBMProcess(*mp_neg_r), EuropeanPayoff<OptionType::Call>(95.0));
-        MonteCarloEngine<GBMProcess, EuropeanPayoff<OptionType::Put>, StandardSampling>
-            ep_nr(GBMProcess(*mp_neg_r), EuropeanPayoff<OptionType::Put>(95.0));
-        const auto rc_nr = ec_nr.price(cfg1);
-        const auto rp_nr = ep_nr.price(cfg1);
+        const auto rc_nr = price_gbm(mp_neg_r, call95, cfg1_a);
+        const auto rp_nr = price_gbm(mp_neg_r, put95,  cfg1_s);
         check::within_se("euro_call_neg_r_anti", rc_nr->price, rc_nr->std_error, ref_c_nr, 4.0);
         check::within_se("euro_put_neg_r_std", rp_nr->price, rp_nr->std_error, ref_p_nr, 4.0);
     }
 
     {
-        const auto mp = MarketParams::create(100.0, 0.05, 0.20, 1.0, 0.0);
-        SimConfig cfg{.paths = 200'000, .steps = 1, .seed = 777};
+        const auto mp = *MarketParams::create(100.0, 0.05, 0.20, 1.0, 0.0);
         auto ratio_at_K = [&](double K) -> double {
-            MonteCarloEngine<GBMProcess, EuropeanPayoff<OptionType::Call>, StandardSampling>
-                es{GBMProcess(*mp), EuropeanPayoff<OptionType::Call>(K)};
-            MonteCarloEngine<GBMProcess, EuropeanPayoff<OptionType::Call>, AntitheticSampling>
-                ea{GBMProcess(*mp), EuropeanPayoff<OptionType::Call>(K)};
-            const auto rs = es.price(cfg);
-            const auto ra = ea.price(cfg);
+            const auto pay = *EuropeanSpec::create(OptionType::Call, K);
+            SimConfig cs{.paths = 200'000, .steps = 1, .seed = 777, .sampling = SamplingMode::Standard};
+            SimConfig ca = cs; ca.sampling = SamplingMode::Antithetic;
+            const auto rs = price_gbm(mp, pay, cs);
+            const auto ra = price_gbm(mp, pay, ca);
             const double r = rs->std_error / ra->std_error;
             return r * r;
         };
@@ -1731,19 +1537,15 @@ void test_stats_and_european() {
     }
 
     {
-        const auto mp = MarketParams::create(100.0, 0.05, 0.20, 1.0, 0.02);
+        const auto mp = *MarketParams::create(100.0, 0.05, 0.20, 1.0, 0.02);
         const double K = 100.0;
-        const GreeksResult ref_c = black_scholes_greeks<OptionType::Call>(100.0, K, 0.05, 0.02, 0.20, 1.0);
-        const GreeksResult ref_p = black_scholes_greeks<OptionType::Put>(100.0, K, 0.05, 0.02, 0.20, 1.0);
+        const GreeksResult ref_c = black_scholes_greeks(OptionType::Call, 100.0, K, 0.05, 0.02, 0.20, 1.0);
+        const GreeksResult ref_p = black_scholes_greeks(OptionType::Put,  100.0, K, 0.05, 0.02, 0.20, 1.0);
 
-        SimConfig cfg{.paths = 200'000, .steps = 1, .seed = 2025};
-        MonteCarloEngine<GBMProcess, EuropeanPayoff<OptionType::Call>, AntitheticSampling>
-            ec{GBMProcess(*mp), EuropeanPayoff<OptionType::Call>(K)};
-        MonteCarloEngine<GBMProcess, EuropeanPayoff<OptionType::Put>, AntitheticSampling>
-            ep{GBMProcess(*mp), EuropeanPayoff<OptionType::Put>(K)};
+        SimConfig cfg{.paths = 200'000, .steps = 1, .seed = 2025, .sampling = SamplingMode::Antithetic};
+        const auto gc = price_gbm_greeks(mp, *EuropeanSpec::create(OptionType::Call, K), cfg);
+        const auto gp = price_gbm_greeks(mp, *EuropeanSpec::create(OptionType::Put,  K), cfg);
 
-        const auto gc = ec.price_with_greeks(cfg);
-        const auto gp = ep.price_with_greeks(cfg);
         check::within_se("euro_call_mc_price", gc->price.value, gc->price.std_error, ref_c.price, 4.0);
         check::within_se("euro_call_mc_delta", gc->delta.value, gc->delta.std_error, ref_c.delta, 4.0);
         check::within_se("euro_call_mc_gamma", gc->gamma.value, gc->gamma.std_error, ref_c.gamma, 4.0);
@@ -1759,10 +1561,11 @@ void test_stats_and_european() {
         check::within_se("euro_put_mc_rho",    gp->rho.value,   gp->rho.std_error,   ref_p.rho,   4.0);
 
         bool theta_scan_ok = true;
+        const auto call_spec = *EuropeanSpec::create(OptionType::Call, K);
         for (double h : {0.001, 0.005, 0.02}) {
             GreeksConfig gcfg{};
             gcfg.theta_h = h;
-            const auto gt = ec.price_with_greeks(cfg, gcfg);
+            const auto gt = price_gbm_greeks(mp, call_spec, cfg, gcfg);
             if (!gt.has_value() || !(gt->theta.value < 0.0) ||
                 std::fabs((gt->theta.value - ref_c.theta) / gt->theta.std_error) > 4.0) {
                 theta_scan_ok = false;
@@ -1784,19 +1587,14 @@ void test_exotics_and_greeks() {
 #endif
 
     {
-        const auto mp = MarketParams::create(100.0, 0.05, 0.25, 1.0, 0.02);
+        const auto mp = *MarketParams::create(100.0, 0.05, 0.25, 1.0, 0.02);
         const double K = 100.0;
         for (std::size_t m : {std::size_t{12}, std::size_t{252}}) {
-            SimConfig cfg{.paths = kMultiPaths, .steps = m, .seed = 400 + m};
-            MonteCarloEngine<GBMProcess, GeometricAsianPayoff<OptionType::Call>, AntitheticSampling>
-                gc{GBMProcess(*mp), GeometricAsianPayoff<OptionType::Call>(K)};
-            MonteCarloEngine<GBMProcess, GeometricAsianPayoff<OptionType::Put>, AntitheticSampling>
-                gp{GBMProcess(*mp), GeometricAsianPayoff<OptionType::Put>(K)};
-
-            const auto rc = gc.price(cfg);
-            const auto rp = gp.price(cfg);
-            const double ref_c = kemna_vorst_discrete<OptionType::Call>(100.0, K, 0.05, 0.02, 0.25, 1.0, m);
-            const double ref_p = kemna_vorst_discrete<OptionType::Put>(100.0, K, 0.05, 0.02, 0.25, 1.0, m);
+            SimConfig cfg{.paths = kMultiPaths, .steps = m, .seed = 400 + m, .sampling = SamplingMode::Antithetic};
+            const auto rc = price_gbm(mp, *GeometricAsianSpec::create(OptionType::Call, K), cfg);
+            const auto rp = price_gbm(mp, *GeometricAsianSpec::create(OptionType::Put,  K), cfg);
+            const double ref_c = kemna_vorst_discrete(OptionType::Call, 100.0, K, 0.05, 0.02, 0.25, 1.0, m);
+            const double ref_p = kemna_vorst_discrete(OptionType::Put,  100.0, K, 0.05, 0.02, 0.25, 1.0, m);
 
             check::within_se(m == 12 ? "geom_asian_call_m12" : "geom_asian_call_m252",
                              rc->price, rc->std_error, ref_c, 4.0);
@@ -1806,77 +1604,56 @@ void test_exotics_and_greeks() {
     }
 
     {
-        const auto mp_pos = MarketParams::create(100.0, 0.05, 0.25, 1.0, 0.0);
-        const auto mp_r0  = MarketParams::create(100.0, 0.00, 0.25, 1.0, 0.0);
-        SimConfig cfg{.paths = kMultiPaths, .steps = 64, .seed = 505, .threads = 1, .force_multi_step = true};
+        const auto mp_pos = *MarketParams::create(100.0, 0.05, 0.25, 1.0, 0.0);
+        const auto mp_r0  = *MarketParams::create(100.0, 0.00, 0.25, 1.0, 0.0);
+        SimConfig cfg{.paths = kMultiPaths, .steps = 64, .seed = 505, .threads = 1,
+                      .sampling = SamplingMode::Standard, .force_multi_step = true};
 
-        MonteCarloEngine<GBMProcess, GeometricAsianPayoff<OptionType::Call>, StandardSampling>
-            gc(GBMProcess(*mp_pos), GeometricAsianPayoff<OptionType::Call>(100.0));
-        MonteCarloEngine<GBMProcess, ArithmeticAsianPayoff<OptionType::Call>, StandardSampling>
-            ac(GBMProcess(*mp_pos), ArithmeticAsianPayoff<OptionType::Call>(100.0));
-        const double euro_c = black_scholes_price<OptionType::Call>(100.0, 100.0, 0.05, 0.0, 0.25, 1.0);
-
-        const auto rgc = gc.price(cfg);
-        const auto rac = ac.price(cfg);
+        const double euro_c = black_scholes_price(OptionType::Call, 100.0, 100.0, 0.05, 0.0, 0.25, 1.0);
+        const auto rgc = price_gbm(mp_pos, *GeometricAsianSpec::create(OptionType::Call, 100.0), cfg);
+        const auto rac = price_gbm(mp_pos, *ArithmeticAsianSpec::create(OptionType::Call, 100.0), cfg);
         check::is_true("asian_call_jensen_bounds",
             rgc->price <= rac->price && rac->price <= euro_c);
 
-        MonteCarloEngine<GBMProcess, GeometricAsianPayoff<OptionType::Put>, StandardSampling>
-            gp(GBMProcess(*mp_r0), GeometricAsianPayoff<OptionType::Put>(100.0));
-        MonteCarloEngine<GBMProcess, ArithmeticAsianPayoff<OptionType::Put>, StandardSampling>
-            ap(GBMProcess(*mp_r0), ArithmeticAsianPayoff<OptionType::Put>(100.0));
-        const double euro_p = black_scholes_price<OptionType::Put>(100.0, 100.0, 0.0, 0.0, 0.25, 1.0);
-
-        const auto rgp = gp.price(cfg);
-        const auto rap = ap.price(cfg);
+        const double euro_p = black_scholes_price(OptionType::Put, 100.0, 100.0, 0.0, 0.0, 0.25, 1.0);
+        const auto rgp = price_gbm(mp_r0, *GeometricAsianSpec::create(OptionType::Put, 100.0), cfg);
+        const auto rap = price_gbm(mp_r0, *ArithmeticAsianSpec::create(OptionType::Put, 100.0), cfg);
         check::is_true("asian_put_jensen_bounds",
             rap->price <= rgp->price && rap->price <= euro_p);
     }
 
     {
         check::is_true("barrier_up_rejects_s0_ge_b",
-            BarrierPayoff<OptionType::Call, BarrierType::UpOut>::create(100.0, 100.0, 100.0).error()
+            BarrierSpec::create(OptionType::Call, BarrierType::UpOut, 100.0, 100.0, 100.0).error()
                 == ValidationError::InvalidBarrier);
         check::is_true("barrier_down_rejects_s0_le_b",
-            BarrierPayoff<OptionType::Put, BarrierType::DownIn>::create(100.0, 100.0, 100.0).error()
+            BarrierSpec::create(OptionType::Put, BarrierType::DownIn, 100.0, 100.0, 100.0).error()
                 == ValidationError::InvalidBarrier);
 
-        const auto mp = MarketParams::create(100.0, 0.05, 0.20, 1.0, 0.01);
-        SimConfig cfg_bar{.paths = kMultiPaths, .steps = 252, .seed = 601, .threads = 1, .force_multi_step = true};
+        const auto mp = *MarketParams::create(100.0, 0.05, 0.20, 1.0, 0.01);
+        SimConfig cfg_bar{.paths = kMultiPaths, .steps = 252, .seed = 601, .threads = 1,
+                          .sampling = SamplingMode::Standard, .force_multi_step = true};
 
-        MonteCarloEngine<GBMProcess, EuropeanPayoff<OptionType::Call>, StandardSampling>
-            euro_m(GBMProcess(*mp), EuropeanPayoff<OptionType::Call>(100.0));
-        MonteCarloEngine<GBMProcess, BarrierPayoff<OptionType::Call, BarrierType::UpOut>, StandardSampling>
-            uo_c(GBMProcess(*mp), BarrierPayoff<OptionType::Call, BarrierType::UpOut>(100.0, 125.0));
-        MonteCarloEngine<GBMProcess, BarrierPayoff<OptionType::Call, BarrierType::UpIn>, StandardSampling>
-            ui_c(GBMProcess(*mp), BarrierPayoff<OptionType::Call, BarrierType::UpIn>(100.0, 125.0));
-        MonteCarloEngine<GBMProcess, BarrierPayoff<OptionType::Call, BarrierType::DownOut>, StandardSampling>
-            do_c(GBMProcess(*mp), BarrierPayoff<OptionType::Call, BarrierType::DownOut>(100.0, 80.0));
-        MonteCarloEngine<GBMProcess, BarrierPayoff<OptionType::Call, BarrierType::DownIn>, StandardSampling>
-            di_c(GBMProcess(*mp), BarrierPayoff<OptionType::Call, BarrierType::DownIn>(100.0, 80.0));
-
-        const auto r_euro = euro_m.price(cfg_bar);
-        const auto r_uo = uo_c.price(cfg_bar);
-        const auto r_ui = ui_c.price(cfg_bar);
-        const auto r_do = do_c.price(cfg_bar);
-        const auto r_di = di_c.price(cfg_bar);
+        const auto r_euro = price_gbm(mp, *EuropeanSpec::create(OptionType::Call, 100.0), cfg_bar);
+        const auto r_uo = price_gbm(mp, *BarrierSpec::create(OptionType::Call, BarrierType::UpOut,   100.0, 125.0, 100.0), cfg_bar);
+        const auto r_ui = price_gbm(mp, *BarrierSpec::create(OptionType::Call, BarrierType::UpIn,    100.0, 125.0, 100.0), cfg_bar);
+        const auto r_do = price_gbm(mp, *BarrierSpec::create(OptionType::Call, BarrierType::DownOut, 100.0,  80.0, 100.0), cfg_bar);
+        const auto r_di = price_gbm(mp, *BarrierSpec::create(OptionType::Call, BarrierType::DownIn,  100.0,  80.0, 100.0), cfg_bar);
 
         check::close("barrier_crn_up_inout_parity", r_uo->price + r_ui->price, r_euro->price, 1e-12);
         check::close("barrier_crn_dn_inout_parity", r_do->price + r_di->price, r_euro->price, 1e-12);
 
-        MonteCarloEngine<GBMProcess, BarrierPayoff<OptionType::Call, BarrierType::UpOut>, StandardSampling>
-            uo_far(GBMProcess(*mp), BarrierPayoff<OptionType::Call, BarrierType::UpOut>(100.0, 1e6));
-        MonteCarloEngine<GBMProcess, BarrierPayoff<OptionType::Call, BarrierType::DownOut>, StandardSampling>
-            do_far(GBMProcess(*mp), BarrierPayoff<OptionType::Call, BarrierType::DownOut>(100.0, 1e-6));
-        check::close("barrier_up_far_eq_euro", uo_far.price(cfg_bar)->price, r_euro->price, 1e-12);
-        check::close("barrier_dn_far_eq_euro", do_far.price(cfg_bar)->price, r_euro->price, 1e-12);
+        const auto uo_far = price_gbm(mp, *BarrierSpec::create(OptionType::Call, BarrierType::UpOut,   100.0, 1e6,  100.0), cfg_bar);
+        const auto do_far = price_gbm(mp, *BarrierSpec::create(OptionType::Call, BarrierType::DownOut, 100.0, 1e-6, 100.0), cfg_bar);
+        check::close("barrier_up_far_eq_euro", uo_far->price, r_euro->price, 1e-12);
+        check::close("barrier_dn_far_eq_euro", do_far->price, r_euro->price, 1e-12);
 
-        auto check_bgk = [&]<OptionType OT, BarrierType BT>(const char* name, double H) {
-            MonteCarloEngine<GBMProcess, BarrierPayoff<OT, BT>, AntitheticSampling>
-                eng(GBMProcess(*mp), BarrierPayoff<OT, BT>(100.0, H));
-            const auto r = eng.price(cfg_bar);
-            const double ref = reiner_rubinstein_bgk<OT, BT>(100.0, 100.0, H, 0.05, 0.01, 0.20, 1.0, 252);
-            // 0.025 slack covers O(1/m) BGK continuity-shift residual.
+        SimConfig cfg_bar_a = cfg_bar;
+        cfg_bar_a.sampling = SamplingMode::Antithetic;
+
+        auto check_bgk = [&](const char* name, OptionType ot, BarrierType bt, double H) {
+            const auto r = price_gbm(mp, *BarrierSpec::create(ot, bt, 100.0, H, 100.0), cfg_bar_a);
+            const double ref = reiner_rubinstein_bgk(ot, bt, 100.0, 100.0, H, 0.05, 0.01, 0.20, 1.0, 252);
             const double diff = std::fabs(r->price - ref);
             const bool ok = std::isfinite(r->price) && std::isfinite(r->std_error)
                          && diff <= 4.0 * r->std_error + 0.025;
@@ -1884,26 +1661,26 @@ void test_exotics_and_greeks() {
                         name, r->price, ref, r->price - ref, r->std_error, ok ? "ok" : "FAIL");
             check::record(ok);
         };
-        check_bgk.template operator()<OptionType::Call, BarrierType::UpOut>("bar_call_upout_bgk", 125.0);
-        check_bgk.template operator()<OptionType::Call, BarrierType::UpIn>("bar_call_upin_bgk", 125.0);
-        check_bgk.template operator()<OptionType::Call, BarrierType::DownOut>("bar_call_dnout_bgk", 80.0);
-        check_bgk.template operator()<OptionType::Call, BarrierType::DownIn>("bar_call_dnin_bgk", 80.0);
-        check_bgk.template operator()<OptionType::Put,  BarrierType::UpOut>("bar_put_upout_bgk", 125.0);
-        check_bgk.template operator()<OptionType::Put,  BarrierType::UpIn>("bar_put_upin_bgk", 125.0);
-        check_bgk.template operator()<OptionType::Put,  BarrierType::DownOut>("bar_put_dnout_bgk", 80.0);
-        check_bgk.template operator()<OptionType::Put,  BarrierType::DownIn>("bar_put_dnin_bgk", 80.0);
+        check_bgk("bar_call_upout_bgk", OptionType::Call, BarrierType::UpOut,   125.0);
+        check_bgk("bar_call_upin_bgk",  OptionType::Call, BarrierType::UpIn,    125.0);
+        check_bgk("bar_call_dnout_bgk", OptionType::Call, BarrierType::DownOut,  80.0);
+        check_bgk("bar_call_dnin_bgk",  OptionType::Call, BarrierType::DownIn,   80.0);
+        check_bgk("bar_put_upout_bgk",  OptionType::Put,  BarrierType::UpOut,   125.0);
+        check_bgk("bar_put_upin_bgk",   OptionType::Put,  BarrierType::UpIn,    125.0);
+        check_bgk("bar_put_dnout_bgk",  OptionType::Put,  BarrierType::DownOut,  80.0);
+        check_bgk("bar_put_dnin_bgk",   OptionType::Put,  BarrierType::DownIn,   80.0);
 
-        const double rr_cont = reiner_rubinstein_continuous<OptionType::Call, BarrierType::UpOut>(
-            100.0, 100.0, 125.0, 0.05, 0.01, 0.20, 1.0);
+        const double rr_cont = reiner_rubinstein_continuous(
+            OptionType::Call, BarrierType::UpOut, 100.0, 100.0, 125.0, 0.05, 0.01, 0.20, 1.0);
         double errs[3] = {0.0, 0.0, 0.0};
         const std::size_t ms[3] = {64, 252, 1000};
+        const auto bar_uo_spec = *BarrierSpec::create(OptionType::Call, BarrierType::UpOut, 100.0, 125.0, 100.0);
         for (int k = 0; k < 3; ++k) {
-            SimConfig cfg_r{.paths = kRefinePaths, .steps = ms[k], .seed = 710 + static_cast<std::uint64_t>(k)};
-            MonteCarloEngine<GBMProcess, BarrierPayoff<OptionType::Call, BarrierType::UpOut>, AntitheticSampling>
-                eng(GBMProcess(*mp), BarrierPayoff<OptionType::Call, BarrierType::UpOut>(100.0, 125.0));
-            const auto r = eng.price(cfg_r);
-            const double bgk = reiner_rubinstein_bgk<OptionType::Call, BarrierType::UpOut>(
-                100.0, 100.0, 125.0, 0.05, 0.01, 0.20, 1.0, ms[k]);
+            SimConfig cfg_r{.paths = kRefinePaths, .steps = ms[k], .seed = 710 + static_cast<std::uint64_t>(k),
+                            .sampling = SamplingMode::Antithetic};
+            const auto r = price_gbm(mp, bar_uo_spec, cfg_r);
+            const double bgk = reiner_rubinstein_bgk(
+                OptionType::Call, BarrierType::UpOut, 100.0, 100.0, 125.0, 0.05, 0.01, 0.20, 1.0, ms[k]);
             errs[k] = std::fabs(r->price - rr_cont);
             std::printf("  Barrier UpOut refinement m=%4zu: mc=%.5f cont=%.5f |mc-cont|=%.5f |mc-bgk|=%.5f (se=%.5f)\n",
                         ms[k], r->price, rr_cont, errs[k], std::fabs(r->price - bgk), r->std_error);
@@ -1912,21 +1689,13 @@ void test_exotics_and_greeks() {
     }
 
     {
-        const auto mp = MarketParams::create(100.0, 0.05, 0.20, 1.0, 0.01);
-        SimConfig cfg_lb{.paths = kMultiPaths, .steps = 252, .seed = 801};
+        const auto mp = *MarketParams::create(100.0, 0.05, 0.20, 1.0, 0.01);
+        SimConfig cfg_lb{.paths = kMultiPaths, .steps = 252, .seed = 801, .sampling = SamplingMode::Antithetic};
 
-        auto check_lb_bgk = [&]<OptionType OT, LookbackStyle ST>(const char* name, double K) {
-            LookbackPayoff<OT, ST> pf = [&]() {
-                if constexpr (ST == LookbackStyle::FloatingStrike) {
-                    return LookbackPayoff<OT, ST>();
-                } else {
-                    return LookbackPayoff<OT, ST>(K);
-                }
-            }();
-            MonteCarloEngine<GBMProcess, LookbackPayoff<OT, ST>, AntitheticSampling>
-                eng(GBMProcess(*mp), pf);
-            const auto r = eng.price(cfg_lb);
-            const double bgk = lookback_bgk<OT, ST>(100.0, K, 0.05, 0.01, 0.20, 1.0, 252);
+        auto check_lb_bgk = [&](const char* name, OptionType ot, LookbackStyle st, double K) {
+            const auto pf = *LookbackSpec::create(ot, st, K);
+            const auto r = price_gbm(mp, pf, cfg_lb);
+            const double bgk = lookback_bgk(ot, st, 100.0, K, 0.05, 0.01, 0.20, 1.0, 252);
             const double diff = std::fabs(r->price - bgk);
             const bool ok = std::isfinite(r->price) && std::isfinite(r->std_error)
                          && diff <= 4.0 * r->std_error + 0.05;
@@ -1936,25 +1705,25 @@ void test_exotics_and_greeks() {
             return *r;
         };
 
-        const auto r_fix_c = check_lb_bgk.template operator()<OptionType::Call, LookbackStyle::FixedStrike>("lb_fixed_call_bgk", 100.0);
-        (void)check_lb_bgk.template operator()<OptionType::Put, LookbackStyle::FixedStrike>("lb_fixed_put_bgk", 100.0);
-        (void)check_lb_bgk.template operator()<OptionType::Call, LookbackStyle::FloatingStrike>("lb_float_call_bgk", 100.0);
-        (void)check_lb_bgk.template operator()<OptionType::Put, LookbackStyle::FloatingStrike>("lb_float_put_bgk", 100.0);
+        const auto r_fix_c = check_lb_bgk("lb_fixed_call_bgk", OptionType::Call, LookbackStyle::FixedStrike,    100.0);
+        (void)check_lb_bgk("lb_fixed_put_bgk",  OptionType::Put,  LookbackStyle::FixedStrike,    100.0);
+        (void)check_lb_bgk("lb_float_call_bgk", OptionType::Call, LookbackStyle::FloatingStrike, 100.0);
+        (void)check_lb_bgk("lb_float_put_bgk",  OptionType::Put,  LookbackStyle::FloatingStrike, 100.0);
 
-        const double euro_c = black_scholes_price<OptionType::Call>(100.0, 100.0, 0.05, 0.01, 0.20, 1.0);
+        const double euro_c = black_scholes_price(OptionType::Call, 100.0, 100.0, 0.05, 0.01, 0.20, 1.0);
         check::is_true("lb_fixed_call_ge_euro", r_fix_c.price >= euro_c);
 
-        const double lb_cont = lookback_continuous<OptionType::Call, LookbackStyle::FloatingStrike>(
-            100.0, 100.0, 0.05, 0.01, 0.20, 1.0);
+        const double lb_cont = lookback_continuous(
+            OptionType::Call, LookbackStyle::FloatingStrike, 100.0, 100.0, 0.05, 0.01, 0.20, 1.0);
         double lb_errs[3] = {0.0, 0.0, 0.0};
         const std::size_t ms[3] = {64, 252, 1000};
+        const auto lb_fl = *LookbackSpec::create_floating(OptionType::Call);
         for (int k = 0; k < 3; ++k) {
-            SimConfig cfg_r{.paths = kRefinePaths, .steps = ms[k], .seed = 820 + static_cast<std::uint64_t>(k)};
-            MonteCarloEngine<GBMProcess, LookbackPayoff<OptionType::Call, LookbackStyle::FloatingStrike>, AntitheticSampling>
-                eng{GBMProcess(*mp), LookbackPayoff<OptionType::Call, LookbackStyle::FloatingStrike>()};
-            const auto r = eng.price(cfg_r);
-            const double bgk = lookback_bgk<OptionType::Call, LookbackStyle::FloatingStrike>(
-                100.0, 100.0, 0.05, 0.01, 0.20, 1.0, ms[k]);
+            SimConfig cfg_r{.paths = kRefinePaths, .steps = ms[k], .seed = 820 + static_cast<std::uint64_t>(k),
+                            .sampling = SamplingMode::Antithetic};
+            const auto r = price_gbm(mp, lb_fl, cfg_r);
+            const double bgk = lookback_bgk(
+                OptionType::Call, LookbackStyle::FloatingStrike, 100.0, 100.0, 0.05, 0.01, 0.20, 1.0, ms[k]);
             lb_errs[k] = std::fabs(r->price - lb_cont);
             std::printf("  Lookback FloatCall refinement m=%4zu: mc=%.5f cont=%.5f |mc-cont|=%.5f |mc-bgk|=%.5f (se=%.5f)\n",
                         ms[k], r->price, lb_cont, lb_errs[k], std::fabs(r->price - bgk), r->std_error);
@@ -1963,18 +1732,16 @@ void test_exotics_and_greeks() {
     }
 
     {
-        const auto mp = MarketParams::create(100.0, 0.05, 0.20, 1.0, 0.02);
+        const auto mp = *MarketParams::create(100.0, 0.05, 0.20, 1.0, 0.02);
         const double K = 100.0;
         const std::size_t m = 64;
-        SimConfig cfg_g{.paths = kMultiPaths, .steps = m, .seed = 901};
+        SimConfig cfg_g{.paths = kMultiPaths, .steps = m, .seed = 901, .sampling = SamplingMode::Antithetic};
 
         {
-            MonteCarloEngine<GBMProcess, GeometricAsianPayoff<OptionType::Call>, AntitheticSampling>
-                eng{GBMProcess(*mp), GeometricAsianPayoff<OptionType::Call>(K)};
-            const auto g = eng.price_with_greeks(cfg_g);
+            const auto g = price_gbm_greeks(mp, *GeometricAsianSpec::create(OptionType::Call, K), cfg_g);
 
             auto kv = [&](double s_, double r_, double sig_, double t_) {
-                return kemna_vorst_discrete<OptionType::Call>(s_, K, r_, 0.02, sig_, t_, m);
+                return kemna_vorst_discrete(OptionType::Call, s_, K, r_, 0.02, sig_, t_, m);
             };
             const double h_s = 1e-3, h_v = 1e-4, h_r = 1e-4, h_t = 1e-4;
             const double p0 = kv(100.0, 0.05, 0.20, 1.0);
@@ -1992,38 +1759,33 @@ void test_exotics_and_greeks() {
         }
 
         {
-            MonteCarloEngine<GBMProcess, LookbackPayoff<OptionType::Call, LookbackStyle::FloatingStrike>, AntitheticSampling>
-                eng{GBMProcess(*mp), LookbackPayoff<OptionType::Call, LookbackStyle::FloatingStrike>()};
-            const auto g = eng.price_with_greeks(cfg_g);
-            check::close("lb_float_homogeneity_delta", g->delta.value, g->price.value / mp->s0, 1e-12);
+            const auto g = price_gbm_greeks(mp, *LookbackSpec::create_floating(OptionType::Call), cfg_g);
+            check::close("lb_float_homogeneity_delta", g->delta.value, g->price.value / mp.s0, 1e-12);
             check::is_true("lb_float_homogeneity_gamma", g->gamma.value == 0.0 && g->gamma.std_error == 0.0);
         }
 
         {
-            auto check_exotic_fd = [&]<typename PayoffT>(const char* tag, PayoffT pf) {
-                MonteCarloEngine<GBMProcess, PayoffT, AntitheticSampling> eng(GBMProcess(*mp), pf);
-                const auto g = eng.price_with_greeks(cfg_g);
+            auto check_exotic_fd = [&](const char* tag, const SmoothPayoffSpec& smooth_pf) {
+                const PayoffSpec pf = to_payoff_spec(smooth_pf);
+                const auto g = price_gbm_greeks(mp, smooth_pf, cfg_g);
 
                 auto price_at = [&](MarketParams p_mod) {
-                    MonteCarloEngine<GBMProcess, PayoffT, AntitheticSampling> e(GBMProcess(p_mod), pf);
-                    return e.price(cfg_g)->price;
+                    return price_gbm(p_mod, pf, cfg_g)->price;
                 };
-                MarketParams sp = *mp, sm = *mp;
+                MarketParams sp = mp, sm = mp;
                 sp.s0 += 0.5; sm.s0 -= 0.5;
                 const double fd_d = (price_at(sp) - price_at(sm)) / 1.0;
 
-                MarketParams gp_p = *mp, gp_m = *mp;
-                gp_p.s0 = mp->s0 * 1.01; gp_m.s0 = mp->s0 * 0.99;
-                MonteCarloEngine<GBMProcess, PayoffT, AntitheticSampling> ep_d(GBMProcess(gp_p), pf);
-                MonteCarloEngine<GBMProcess, PayoffT, AntitheticSampling> em_d(GBMProcess(gp_m), pf);
-                const double fd_g = (ep_d.price_with_greeks(cfg_g)->delta.value -
-                                     em_d.price_with_greeks(cfg_g)->delta.value) / (0.02 * mp->s0);
+                MarketParams gp_p = mp, gp_m = mp;
+                gp_p.s0 = mp.s0 * 1.01; gp_m.s0 = mp.s0 * 0.99;
+                const double fd_g = (price_gbm_greeks(gp_p, smooth_pf, cfg_g)->delta.value -
+                                     price_gbm_greeks(gp_m, smooth_pf, cfg_g)->delta.value) / (0.02 * mp.s0);
 
-                MarketParams vp = *mp, vm = *mp;
+                MarketParams vp = mp, vm = mp;
                 vp.sigma += 1e-3; vm.sigma -= 1e-3;
                 const double fd_v = (price_at(vp) - price_at(vm)) / 2e-3;
 
-                MarketParams rp = *mp, rm = *mp;
+                MarketParams rp = mp, rm = mp;
                 rp.r += 1e-4; rm.r -= 1e-4;
                 const double fd_r = (price_at(rp) - price_at(rm)) / 2e-4;
 
@@ -2038,45 +1800,38 @@ void test_exotics_and_greeks() {
                     std::isfinite(g->theta.value);
                 check::is_true(tag, ok);
             };
-            check_exotic_fd("arith_asian_5g", ArithmeticAsianPayoff<OptionType::Call>(K));
-            // K = 105 > S0 avoids the t_0 kink at M_0 = S0 = K.
-            check_exotic_fd("fixed_lb_5g",    LookbackPayoff<OptionType::Call, LookbackStyle::FixedStrike>(105.0));
+            check_exotic_fd("arith_asian_5g", *ArithmeticAsianSpec::create(OptionType::Call, K));
+            check_exotic_fd("fixed_lb_5g",    *LookbackSpec::create_fixed(OptionType::Call, 105.0));
         }
 
         {
             const double H = 85.0;
             const std::size_t m_bar = 128;
-            SimConfig cfg_b{.paths = kMultiPaths, .steps = m_bar, .seed = 955};
+            SimConfig cfg_b{.paths = kMultiPaths, .steps = m_bar, .seed = 955, .sampling = SamplingMode::Standard};
             GreeksConfig gcfg{};
             gcfg.eps_s0_rel = 1e-2;
 
-            BarrierPayoff<OptionType::Call, BarrierType::DownOut> bar_pf(K, H);
-            MonteCarloEngine<GBMProcess, BarrierPayoff<OptionType::Call, BarrierType::DownOut>, StandardSampling>
-                eng_bar(GBMProcess(*mp), bar_pf);
-            const auto gb = eng_bar.price_with_barrier_greeks(cfg_b, gcfg);
+            const auto bar_pf = *BarrierSpec::create(OptionType::Call, BarrierType::DownOut, K, H, mp.s0);
+            const auto gb = price_barrier_greeks(mp, bar_pf, cfg_b, gcfg);
 
-            MarketParams mp_p = *mp, mp_m = *mp;
-            mp_p.s0 = mp->s0 * (1.0 + gcfg.eps_s0_rel);
-            mp_m.s0 = mp->s0 * (1.0 - gcfg.eps_s0_rel);
+            MarketParams mp_p = mp, mp_m = mp;
+            mp_p.s0 = mp.s0 * (1.0 + gcfg.eps_s0_rel);
+            mp_m.s0 = mp.s0 * (1.0 - gcfg.eps_s0_rel);
             const double two_eps = mp_p.s0 - mp_m.s0;
 
-            MonteCarloEngine<GBMProcess, BarrierPayoff<OptionType::Call, BarrierType::DownOut>, StandardSampling>
-                eng_p(GBMProcess(mp_p), bar_pf);
-            MonteCarloEngine<GBMProcess, BarrierPayoff<OptionType::Call, BarrierType::DownOut>, StandardSampling>
-                eng_m(GBMProcess(mp_m), bar_pf);
             SimConfig cfg_p = cfg_b; cfg_p.seed = 956;
             SimConfig cfg_m = cfg_b; cfg_m.seed = 957;
-            const auto rp = eng_p.price(cfg_p);
-            const auto rm = eng_m.price(cfg_m);
+            const auto rp = price_gbm(mp_p, bar_pf, cfg_p);
+            const auto rm = price_gbm(mp_m, bar_pf, cfg_m);
             const double indep_delta = (rp->price - rm->price) / two_eps;
             const double indep_se = std::sqrt(rp->std_error * rp->std_error +
                                               rm->std_error * rm->std_error) / two_eps;
             const double crn_var_ratio = (indep_se / gb->delta.std_error) * (indep_se / gb->delta.std_error);
 
-            const double bgk_dp = reiner_rubinstein_bgk<OptionType::Call, BarrierType::DownOut>(
-                mp_p.s0, K, H, mp->r, mp->q, mp->sigma, mp->T, m_bar);
-            const double bgk_dm = reiner_rubinstein_bgk<OptionType::Call, BarrierType::DownOut>(
-                mp_m.s0, K, H, mp->r, mp->q, mp->sigma, mp->T, m_bar);
+            const double bgk_dp = reiner_rubinstein_bgk(
+                OptionType::Call, BarrierType::DownOut, mp_p.s0, K, H, mp.r, mp.q, mp.sigma, mp.T, m_bar);
+            const double bgk_dm = reiner_rubinstein_bgk(
+                OptionType::Call, BarrierType::DownOut, mp_m.s0, K, H, mp.r, mp.q, mp.sigma, mp.T, m_bar);
             const double bgk_delta = (bgk_dp - bgk_dm) / two_eps;
 
             std::printf("  Barrier DownOut CRN Delta: %.5f (se=%.5f) vs indep=%.5f (se=%.5f) BGK=%.5f var_ratio=%.1fx\n",
@@ -2088,13 +1843,11 @@ void test_exotics_and_greeks() {
             check::is_true("barrier_other_greeks_finite",
                 std::isfinite(gb->vega.value) && std::isfinite(gb->theta.value) && std::isfinite(gb->rho.value));
 
-            BarrierPayoff<OptionType::Call, BarrierType::UpOut> uo_pf(K, 125.0);
-            MonteCarloEngine<GBMProcess, BarrierPayoff<OptionType::Call, BarrierType::UpOut>, StandardSampling>
-                eng_uo(GBMProcess(*mp), uo_pf);
-            const auto guo = eng_uo.price_with_barrier_greeks(cfg_b, gcfg);
+            const auto uo_pf = *BarrierSpec::create(OptionType::Call, BarrierType::UpOut, K, 125.0, mp.s0);
+            const auto guo = price_barrier_greeks(mp, uo_pf, cfg_b, gcfg);
             const double bgk_uo_d = (
-                reiner_rubinstein_bgk<OptionType::Call, BarrierType::UpOut>(mp_p.s0, K, 125.0, mp->r, mp->q, mp->sigma, mp->T, m_bar) -
-                reiner_rubinstein_bgk<OptionType::Call, BarrierType::UpOut>(mp_m.s0, K, 125.0, mp->r, mp->q, mp->sigma, mp->T, m_bar)
+                reiner_rubinstein_bgk(OptionType::Call, BarrierType::UpOut, mp_p.s0, K, 125.0, mp.r, mp.q, mp.sigma, mp.T, m_bar) -
+                reiner_rubinstein_bgk(OptionType::Call, BarrierType::UpOut, mp_m.s0, K, 125.0, mp.r, mp.q, mp.sigma, mp.T, m_bar)
             ) / two_eps;
             check::is_true("barrier_upout_crn_delta_bgk",
                 std::fabs(guo->delta.value - bgk_uo_d) <= 4.0 * guo->delta.std_error + 0.02);
@@ -2113,38 +1866,34 @@ void test_heston() {
 
     {
         const double sigma = 0.22;
-        const auto hp = HestonParams::create(100.0, 0.04, sigma * sigma, 2.0, sigma * sigma,
-                                             1e-8, -0.5, 1.0, 0.015);
-        SimConfig cfg{.paths = kHestonPaths, .steps = 64, .seed = 1101};
+        const auto hp = *HestonParams::create(100.0, 0.04, sigma * sigma, 2.0, sigma * sigma,
+                                              1e-8, -0.5, 1.0, 0.015);
+        SimConfig cfg{.paths = kHestonPaths, .steps = 64, .seed = 1101, .sampling = SamplingMode::Antithetic};
 
-        MonteCarloEngine<HestonProcess, EuropeanPayoff<OptionType::Call>, AntitheticSampling>
-            hc(HestonProcess(*hp), EuropeanPayoff<OptionType::Call>(100.0));
-        MonteCarloEngine<HestonProcess, EuropeanPayoff<OptionType::Put>, AntitheticSampling>
-            hp_eng(HestonProcess(*hp), EuropeanPayoff<OptionType::Put>(100.0));
-
-        const double bs_c = black_scholes_price<OptionType::Call>(100.0, 100.0, 0.04, 0.015, sigma, 1.0);
-        const double bs_p = black_scholes_price<OptionType::Put>(100.0, 100.0, 0.04, 0.015, sigma, 1.0);
-        const auto rc = hc.price(cfg);
-        const auto rp = hp_eng.price(cfg);
+        const double bs_c = black_scholes_price(OptionType::Call, 100.0, 100.0, 0.04, 0.015, sigma, 1.0);
+        const double bs_p = black_scholes_price(OptionType::Put,  100.0, 100.0, 0.04, 0.015, sigma, 1.0);
+        const auto rc = price_heston(hp, *EuropeanSpec::create(OptionType::Call, 100.0), cfg);
+        const auto rp = price_heston(hp, *EuropeanSpec::create(OptionType::Put,  100.0), cfg);
         check::within_se("heston_gbm_limit_call", rc->price, rc->std_error, bs_c, 4.0);
         check::within_se("heston_gbm_limit_put",  rp->price, rp->std_error, bs_p, 4.0);
     }
 
     // Broadie-Kaya (2006) Case I (Feller-violating); published exact price: 6.8061.
     {
-        const auto hp_bk = HestonParams::create(100.0, 0.0319, 0.010201, 6.21, 0.019,
-                                                0.61, -0.7, 1.0, 0.0);
-        const double cos_bk = heston_cos_price<OptionType::Call>(*hp_bk, 100.0, 128, 10.0);
+        const auto hp_bk = *HestonParams::create(100.0, 0.0319, 0.010201, 6.21, 0.019,
+                                                 0.61, -0.7, 1.0, 0.0);
+        const double cos_bk = heston_cos_price(OptionType::Call, hp_bk, 100.0, 128, 10.0);
         check::close("heston_cos_bk_case1", cos_bk, 6.8061, 1e-4);
 
+        const auto euro = *EuropeanSpec::create(OptionType::Call, 100.0);
         const std::size_t ms[4] = {8, 32, 128, 252};
         double bias[4] = {0.0, 0.0, 0.0, 0.0};
         double ses[4] = {0.0, 0.0, 0.0, 0.0};
         for (int k = 0; k < 4; ++k) {
-            SimConfig cfg{.paths = kHestonPaths, .steps = ms[k], .seed = 1200 + static_cast<std::uint64_t>(k)};
-            MonteCarloEngine<HestonProcess, EuropeanPayoff<OptionType::Call>, AntitheticSampling>
-                eng(HestonProcess(*hp_bk), EuropeanPayoff<OptionType::Call>(100.0));
-            const auto r = eng.price(cfg);
+            SimConfig cfg{.paths = kHestonPaths, .steps = ms[k],
+                          .seed = 1200 + static_cast<std::uint64_t>(k),
+                          .sampling = SamplingMode::Antithetic};
+            const auto r = price_heston(hp_bk, euro, cfg);
             bias[k] = std::fabs(r->price - cos_bk);
             ses[k] = r->std_error;
             std::printf("  Heston Case I refinement m=%3zu: mc=%.5f cos=%.5f |bias|=%.5f (se=%.5f)\n",
@@ -2156,17 +1905,18 @@ void test_heston() {
     }
 
     {
-        const auto hp_fel = HestonParams::create(100.0, 0.05, 0.04, 2.0, 0.04,
-                                                 0.3, -0.5, 1.0, 0.0);
-        const double cos_fel = heston_cos_price<OptionType::Call>(*hp_fel, 100.0, 128, 10.0);
+        const auto hp_fel = *HestonParams::create(100.0, 0.05, 0.04, 2.0, 0.04,
+                                                  0.3, -0.5, 1.0, 0.0);
+        const double cos_fel = heston_cos_price(OptionType::Call, hp_fel, 100.0, 128, 10.0);
+        const auto euro = *EuropeanSpec::create(OptionType::Call, 100.0);
         const std::size_t ms[3] = {32, 128, 252};
         double bias[3] = {0.0, 0.0, 0.0};
         double se_252 = 0.0;
         for (int k = 0; k < 3; ++k) {
-            SimConfig cfg{.paths = kHestonPaths, .steps = ms[k], .seed = 1300 + static_cast<std::uint64_t>(k)};
-            MonteCarloEngine<HestonProcess, EuropeanPayoff<OptionType::Call>, AntitheticSampling>
-                eng(HestonProcess(*hp_fel), EuropeanPayoff<OptionType::Call>(100.0));
-            const auto r = eng.price(cfg);
+            SimConfig cfg{.paths = kHestonPaths, .steps = ms[k],
+                          .seed = 1300 + static_cast<std::uint64_t>(k),
+                          .sampling = SamplingMode::Antithetic};
+            const auto r = price_heston(hp_fel, euro, cfg);
             bias[k] = std::fabs(r->price - cos_fel);
             if (k == 2) se_252 = r->std_error;
             std::printf("  Heston Feller refinement m=%3zu: mc=%.5f cos=%.5f |bias|=%.5f (se=%.5f)\n",
@@ -2177,28 +1927,15 @@ void test_heston() {
     }
 
     {
-        const auto hp = HestonParams::create(100.0, 0.05, 0.04, 2.0, 0.04, 0.3, -0.5, 1.0, 0.0);
-        SimConfig cfg{.paths = 20'000, .steps = 64, .seed = 1401};
+        const auto hp = *HestonParams::create(100.0, 0.05, 0.04, 2.0, 0.04, 0.3, -0.5, 1.0, 0.0);
+        SimConfig cfg{.paths = 20'000, .steps = 64, .seed = 1401, .sampling = SamplingMode::Standard};
 
-        MonteCarloEngine<HestonProcess, EuropeanPayoff<OptionType::Call>, StandardSampling>
-            he_euro(HestonProcess(*hp), EuropeanPayoff<OptionType::Call>(100.0));
-        MonteCarloEngine<HestonProcess, GeometricAsianPayoff<OptionType::Call>, StandardSampling>
-            he_ga(HestonProcess(*hp), GeometricAsianPayoff<OptionType::Call>(100.0));
-        MonteCarloEngine<HestonProcess, ArithmeticAsianPayoff<OptionType::Call>, StandardSampling>
-            he_aa(HestonProcess(*hp), ArithmeticAsianPayoff<OptionType::Call>(100.0));
-        MonteCarloEngine<HestonProcess, BarrierPayoff<OptionType::Call, BarrierType::UpOut>, StandardSampling>
-            he_uo(HestonProcess(*hp), BarrierPayoff<OptionType::Call, BarrierType::UpOut>(100.0, 125.0));
-        MonteCarloEngine<HestonProcess, BarrierPayoff<OptionType::Call, BarrierType::UpIn>, StandardSampling>
-            he_ui(HestonProcess(*hp), BarrierPayoff<OptionType::Call, BarrierType::UpIn>(100.0, 125.0));
-        MonteCarloEngine<HestonProcess, LookbackPayoff<OptionType::Call, LookbackStyle::FixedStrike>, StandardSampling>
-            he_lb(HestonProcess(*hp), LookbackPayoff<OptionType::Call, LookbackStyle::FixedStrike>(100.0));
-
-        const auto r_eu = he_euro.price(cfg);
-        const auto r_ga = he_ga.price(cfg);
-        const auto r_aa = he_aa.price(cfg);
-        const auto r_uo = he_uo.price(cfg);
-        const auto r_ui = he_ui.price(cfg);
-        const auto r_lb = he_lb.price(cfg);
+        const auto r_eu = price_heston(hp, *EuropeanSpec::create(OptionType::Call, 100.0), cfg);
+        const auto r_ga = price_heston(hp, *GeometricAsianSpec::create(OptionType::Call, 100.0), cfg);
+        const auto r_aa = price_heston(hp, *ArithmeticAsianSpec::create(OptionType::Call, 100.0), cfg);
+        const auto r_uo = price_heston(hp, *BarrierSpec::create(OptionType::Call, BarrierType::UpOut, 100.0, 125.0, 100.0), cfg);
+        const auto r_ui = price_heston(hp, *BarrierSpec::create(OptionType::Call, BarrierType::UpIn,  100.0, 125.0, 100.0), cfg);
+        const auto r_lb = price_heston(hp, *LookbackSpec::create_fixed(OptionType::Call, 100.0), cfg);
 
         check::is_true("heston_asian_jensen",
             std::isfinite(r_ga->price) && std::isfinite(r_aa->price) && r_ga->price <= r_aa->price);
@@ -2208,20 +1945,16 @@ void test_heston() {
     }
 
     {
-        const auto hp_bk = HestonParams::create(100.0, 0.0319, 0.010201, 6.21, 0.019,
-                                                0.61, -0.7, 1.0, 0.0);
-        SimConfig cfg{.paths = kHestonPaths, .steps = 128, .seed = 1501};
-        MonteCarloEngine<HestonProcess, EuropeanPayoff<OptionType::Call>, AntitheticSampling>
-            eng_bk(HestonProcess(*hp_bk), EuropeanPayoff<OptionType::Call>(100.0));
-        const auto g_bk = eng_bk.price_with_heston_greeks(cfg);
+        const auto hp_bk = *HestonParams::create(100.0, 0.0319, 0.010201, 6.21, 0.019,
+                                                 0.61, -0.7, 1.0, 0.0);
+        const auto euro = *EuropeanSpec::create(OptionType::Call, 100.0);
+        SimConfig cfg{.paths = kHestonPaths, .steps = 128, .seed = 1501, .sampling = SamplingMode::Antithetic};
+        const auto g_bk = price_heston_greeks(hp_bk, euro, cfg);
 
-        HestonParams sp = *hp_bk, sm = *hp_bk;
+        HestonParams sp = hp_bk, sm = hp_bk;
         sp.s0 += 0.5; sm.s0 -= 0.5;
-        MonteCarloEngine<HestonProcess, EuropeanPayoff<OptionType::Call>, AntitheticSampling>
-            ep(HestonProcess(sp), EuropeanPayoff<OptionType::Call>(100.0));
-        MonteCarloEngine<HestonProcess, EuropeanPayoff<OptionType::Call>, AntitheticSampling>
-            em(HestonProcess(sm), EuropeanPayoff<OptionType::Call>(100.0));
-        const double crn_delta = (ep.price(cfg)->price - em.price(cfg)->price) / 1.0;
+        const double crn_delta = (price_heston(sp, euro, cfg)->price -
+                                  price_heston(sm, euro, cfg)->price) / 1.0;
 
         check::within_se("heston_case1_pw_delta", g_bk->delta.value, g_bk->delta.std_error, crn_delta, 4.0);
         check::is_true("heston_case1_greeks_finite",
@@ -2229,18 +1962,16 @@ void test_heston() {
             std::isfinite(g_bk->d_v0.value) && std::isfinite(g_bk->d_long_run_var.value) &&
             std::isfinite(g_bk->theta.value) && std::isfinite(g_bk->rho.value));
 
-        const auto hp_fel = HestonParams::create(100.0, 0.05, 0.04, 2.0, 0.04,
-                                                 0.3, -0.5, 1.0, 0.0);
-        MonteCarloEngine<HestonProcess, EuropeanPayoff<OptionType::Call>, AntitheticSampling>
-            eng_fel(HestonProcess(*hp_fel), EuropeanPayoff<OptionType::Call>(100.0));
-        const auto g_fel = eng_fel.price_with_heston_greeks(cfg);
+        const auto hp_fel = *HestonParams::create(100.0, 0.05, 0.04, 2.0, 0.04,
+                                                  0.3, -0.5, 1.0, 0.0);
+        const auto g_fel = price_heston_greeks(hp_fel, euro, cfg);
 
         auto cos_fd = [&](auto mutator, double h) {
-            HestonParams p1 = *hp_fel, p2 = *hp_fel;
+            HestonParams p1 = hp_fel, p2 = hp_fel;
             mutator(p1, +h);
             mutator(p2, -h);
-            return (heston_cos_price<OptionType::Call>(p1, 100.0) -
-                    heston_cos_price<OptionType::Call>(p2, 100.0)) / (2.0 * h);
+            return (heston_cos_price(OptionType::Call, p1, 100.0) -
+                    heston_cos_price(OptionType::Call, p2, 100.0)) / (2.0 * h);
         };
         const double ref_delta = cos_fd([](HestonParams& p, double h) { p.s0 += h; }, 1e-3);
         const double ref_dv0   = cos_fd([](HestonParams& p, double h) { p.v0 += h; }, 1e-5);
@@ -2266,16 +1997,14 @@ void test_heston() {
         close_heston_greek("heston_feller_theta", g_fel->theta, ref_theta, 0.10);
         close_heston_greek("heston_feller_rho",   g_fel->rho,   ref_rho,   0.15);
 
-        const auto hp_v0z = HestonParams::create(100.0, 0.05, 0.0, 2.0, 0.04, 0.3, -0.5, 1.0, 0.0);
-        SimConfig cfg_z{.paths = 40'000, .steps = 128, .seed = 1555};
-        MonteCarloEngine<HestonProcess, EuropeanPayoff<OptionType::Call>, AntitheticSampling>
-            eng_z(HestonProcess(*hp_v0z), EuropeanPayoff<OptionType::Call>(100.0));
-        const auto g_z = eng_z.price_with_heston_greeks(cfg_z);
+        const auto hp_v0z = *HestonParams::create(100.0, 0.05, 0.0, 2.0, 0.04, 0.3, -0.5, 1.0, 0.0);
+        SimConfig cfg_z{.paths = 40'000, .steps = 128, .seed = 1555, .sampling = SamplingMode::Antithetic};
+        const auto g_z = price_heston_greeks(hp_v0z, euro, cfg_z);
 
-        HestonParams hp_z_eps = *hp_v0z;
+        HestonParams hp_z_eps = hp_v0z;
         hp_z_eps.v0 = 1e-4;
-        const double ref_dv0_z = (heston_cos_price<OptionType::Call>(hp_z_eps, 100.0) -
-                                  heston_cos_price<OptionType::Call>(*hp_v0z, 100.0)) / 1e-4;
+        const double ref_dv0_z = (heston_cos_price(OptionType::Call, hp_z_eps, 100.0) -
+                                  heston_cos_price(OptionType::Call, hp_v0z, 100.0)) / 1e-4;
         close_heston_greek("heston_v0_zero_dv0_fwd", g_z->d_v0, ref_dv0_z, 3.0);
     }
 }
@@ -2316,7 +2045,8 @@ void test_thread_pool() {
         check::is_true("tp_one_chunk", count.load() == 1);
 
         std::vector<std::size_t> seen(128, 0);
-        for (std::size_t thr : {std::size_t{1}, std::size_t{6}, std::size_t{2}, std::size_t{4}, std::size_t{0}, std::size_t{99}}) {
+        for (std::size_t thr : {std::size_t{1}, std::size_t{6}, std::size_t{2},
+                                std::size_t{4}, std::size_t{0}, std::size_t{99}}) {
             std::fill(seen.begin(), seen.end(), 0);
             pool.parallel_for(seen.size(), thr, [&](std::size_t c) noexcept {
                 seen[c] = c + 1;
@@ -2366,33 +2096,32 @@ void test_thread_pool() {
         };
 
         ThreadPool pool(6, true);
+        MCWorkspace ws;
         const std::size_t thread_counts[] = {1, 2, 4, 6};
 
-        const auto mp = MarketParams::create(100.0, 0.05, 0.20, 1.0, 0.01);
-        const auto hp = HestonParams::create(100.0, 0.0319, 0.010201, 6.21, 0.019, 0.61, -0.7, 1.0, 0.0);
+        const auto mp = *MarketParams::create(100.0, 0.05, 0.20, 1.0, 0.01);
+        const auto hp = *HestonParams::create(100.0, 0.0319, 0.010201, 6.21, 0.019, 0.61, -0.7, 1.0, 0.0);
+        const auto euro_c = *EuropeanSpec::create(OptionType::Call, 100.0);
 
         {
             const std::size_t n_paths = 65'553;
-            MonteCarloEngine<GBMProcess, EuropeanPayoff<OptionType::Call>, StandardSampling>
-                eng_std(GBMProcess(*mp), EuropeanPayoff<OptionType::Call>(100.0), &pool);
-            MonteCarloEngine<GBMProcess, EuropeanPayoff<OptionType::Call>, AntitheticSampling>
-                eng_anti(GBMProcess(*mp), EuropeanPayoff<OptionType::Call>(100.0), &pool);
+            SimConfig base_s{.paths = n_paths, .steps = 1, .seed = 777, .threads = 1, .sampling = SamplingMode::Standard};
+            SimConfig base_a = base_s; base_a.sampling = SamplingMode::Antithetic;
 
-            SimConfig base_cfg{.paths = n_paths, .steps = 1, .seed = 777, .threads = 1};
-            const auto ref_std = eng_std.price(base_cfg);
-            const auto ref_anti = eng_anti.price(base_cfg);
-            const auto ref_g = eng_std.price_with_greeks(base_cfg);
+            const auto ref_std  = price_gbm(mp, euro_c, base_s, &pool, &ws);
+            const auto ref_anti = price_gbm(mp, euro_c, base_a, &pool, &ws);
+            const auto ref_g    = price_gbm_greeks(mp, euro_c, base_s, {}, &pool, &ws);
 
             bool std_inv = ref_std.has_value();
             bool anti_inv = ref_anti.has_value();
             bool greeks_inv = ref_g.has_value();
 
             for (std::size_t thr : thread_counts) {
-                SimConfig cfg = base_cfg;
-                cfg.threads = thr;
-                const auto rs = eng_std.price(cfg);
-                const auto ra = eng_anti.price(cfg);
-                const auto rg = eng_std.price_with_greeks(cfg);
+                SimConfig cs = base_s; cs.threads = thr;
+                SimConfig ca = base_a; ca.threads = thr;
+                const auto rs = price_gbm(mp, euro_c, cs, &pool, &ws);
+                const auto ra = price_gbm(mp, euro_c, ca, &pool, &ws);
+                const auto rg = price_gbm_greeks(mp, euro_c, cs, {}, &pool, &ws);
 
                 std_inv = std_inv && rs.has_value()
                     && bits_eq(rs->price, ref_std->price)
@@ -2417,29 +2146,28 @@ void test_thread_pool() {
 
         {
             const std::size_t n_paths = 32'777;
-            SimConfig base_cfg{.paths = n_paths, .steps = 32, .seed = 888, .threads = 1, .force_multi_step = true};
+            SimConfig base_s{.paths = n_paths, .steps = 32, .seed = 888, .threads = 1,
+                             .sampling = SamplingMode::Standard, .force_multi_step = true};
+            SimConfig base_a = base_s; base_a.sampling = SamplingMode::Antithetic;
 
-            MonteCarloEngine<GBMProcess, EuropeanPayoff<OptionType::Put>, StandardSampling>
-                eng_ms(GBMProcess(*mp), EuropeanPayoff<OptionType::Put>(100.0), &pool);
-            MonteCarloEngine<GBMProcess, BarrierPayoff<OptionType::Call, BarrierType::UpOut>, StandardSampling>
-                eng_bar(GBMProcess(*mp), BarrierPayoff<OptionType::Call, BarrierType::UpOut>(100.0, 125.0), &pool);
-            MonteCarloEngine<GBMProcess, LookbackPayoff<OptionType::Call, LookbackStyle::FloatingStrike>, AntitheticSampling>
-                eng_lb(GBMProcess(*mp), LookbackPayoff<OptionType::Call, LookbackStyle::FloatingStrike>(), &pool);
+            const auto euro_p = *EuropeanSpec::create(OptionType::Put, 100.0);
+            const auto bar_uo = *BarrierSpec::create(OptionType::Call, BarrierType::UpOut, 100.0, 125.0, 100.0);
+            const auto lb_fl  = *LookbackSpec::create_floating(OptionType::Call);
 
-            const auto ref_ms = eng_ms.price(base_cfg);
-            const auto ref_bar_g = eng_bar.price_with_barrier_greeks(base_cfg);
-            const auto ref_lb = eng_lb.price(base_cfg);
+            const auto ref_ms    = price_gbm(mp, euro_p, base_s, &pool, &ws);
+            const auto ref_bar_g = price_barrier_greeks(mp, bar_uo, base_s, {}, &pool, &ws);
+            const auto ref_lb    = price_gbm(mp, lb_fl, base_a, &pool, &ws);
 
             bool ms_inv = ref_ms.has_value();
             bool bar_inv = ref_bar_g.has_value();
             bool lb_inv = ref_lb.has_value();
 
             for (std::size_t thr : thread_counts) {
-                SimConfig cfg = base_cfg;
-                cfg.threads = thr;
-                const auto rms = eng_ms.price(cfg);
-                const auto rbg = eng_bar.price_with_barrier_greeks(cfg);
-                const auto rlb = eng_lb.price(cfg);
+                SimConfig cs = base_s; cs.threads = thr;
+                SimConfig ca = base_a; ca.threads = thr;
+                const auto rms = price_gbm(mp, euro_p, cs, &pool, &ws);
+                const auto rbg = price_barrier_greeks(mp, bar_uo, cs, {}, &pool, &ws);
+                const auto rlb = price_gbm(mp, lb_fl, ca, &pool, &ws);
 
                 ms_inv = ms_inv && rms.has_value()
                     && bits_eq(rms->price, ref_ms->price)
@@ -2461,23 +2189,18 @@ void test_thread_pool() {
 
         {
             const std::size_t n_paths = 24'580;
-            SimConfig base_cfg{.paths = n_paths, .steps = 24, .seed = 999, .threads = 1};
+            SimConfig base_a{.paths = n_paths, .steps = 24, .seed = 999, .threads = 1,
+                             .sampling = SamplingMode::Antithetic};
 
-            MonteCarloEngine<HestonProcess, EuropeanPayoff<OptionType::Call>, AntitheticSampling>
-                eng_null(HestonProcess(*hp), EuropeanPayoff<OptionType::Call>(100.0), nullptr);
-            MonteCarloEngine<HestonProcess, EuropeanPayoff<OptionType::Call>, AntitheticSampling>
-                eng_pool(HestonProcess(*hp), EuropeanPayoff<OptionType::Call>(100.0), &pool);
-
-            const auto ref_null = eng_null.price(base_cfg);
-            const auto ref_hg = eng_pool.price_with_heston_greeks(base_cfg);
+            const auto ref_null = price_heston(hp, euro_c, base_a, nullptr, nullptr);
+            const auto ref_hg   = price_heston_greeks(hp, euro_c, base_a, {}, &pool, &ws);
 
             bool hest_inv = ref_null.has_value();
             bool hest_g_inv = ref_hg.has_value();
             for (std::size_t thr : thread_counts) {
-                SimConfig cfg = base_cfg;
-                cfg.threads = thr;
-                const auto rh = eng_pool.price(cfg);
-                const auto rhg = eng_pool.price_with_heston_greeks(cfg);
+                SimConfig ca = base_a; ca.threads = thr;
+                const auto rh  = price_heston(hp, euro_c, ca, &pool, &ws);
+                const auto rhg = price_heston_greeks(hp, euro_c, ca, {}, &pool, &ws);
                 hest_inv = hest_inv && rh.has_value()
                     && bits_eq(rh->price, ref_null->price)
                     && bits_eq(rh->std_error, ref_null->std_error);
@@ -2498,9 +2221,9 @@ void test_thread_pool() {
 } // namespace
 
 int main() {
-    test_toolchain_and_cpuid();
+    test_toolchain();
     test_types_and_validation();
-    test_avx2_math();
+    test_portable_math();
     test_xoshiro_and_box_muller();
     test_dual_and_jet();
     test_black_scholes_chain_and_iv();
